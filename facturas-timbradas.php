@@ -1,6 +1,6 @@
 <?php
-$pageTitle = 'Facturas timbradas';
-$pageEyebrow = 'Facturas / CFDI emitidos';
+$pageTitle = 'Facturas detalles';
+$pageEyebrow = 'Facturas / Detalles';
 $activeModule = 'facturas';
 $activePage = 'facturas-timbradas';
 $pageAction = '<div class="btn-group"><button class="btn btn-soft-secondary"><i data-lucide="download" class="fs-17 me-1"></i>Exportar</button><button class="btn btn-primary"><i data-lucide="send" class="fs-17 me-1"></i>Enviar CFDI</button></div>';
