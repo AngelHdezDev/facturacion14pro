@@ -71,6 +71,11 @@ final class FacturaAdministrador
                 if ($actualizar->rowCount() !== count($ids)) {
                     throw new RuntimeException('No se pudo desactivar la selección completa. No se desactivó ninguna.');
                 }
+                $liberar = $this->conexion->prepare(
+                    "UPDATE pagos p INNER JOIN facturas f ON f.id = p.id_factura AND f.id_pago = p.id
+                     SET p.id_factura = NULL WHERE f.razon = ? AND f.id IN ({$marcadores})"
+                );
+                $liberar->execute([$this->empresa, ...$ids]);
                 $this->conexion->commit();
                 return count($ids);
             } catch (Throwable $error) {
@@ -93,12 +98,15 @@ final class FacturaAdministrador
         int $pagina = 1,
         int $porPagina = 10,
         string $buscar = '',
-        string $fecha = ''
+        string $fecha = '',
+        string $desde = '',
+        string $hasta = '',
+        bool $exportar = false
     ): array {
         $tipo = $tipo === 'timbradas' ? 'timbradas' : 'pendientes';
         $pagina = max(1, $pagina);
         $porPagina = min(50, max(5, $porPagina));
-        [$condiciones, $parametros] = $this->crearFiltros($tipo, $buscar, $fecha);
+        [$condiciones, $parametros] = $this->crearFiltros($tipo, $buscar, $fecha, $desde, $hasta);
         $where = implode(' AND ', $condiciones);
 
         $conteo = $this->conexion->prepare("SELECT COUNT(*) FROM facturas f LEFT JOIN clientes c ON c.id = f.nombre LEFT JOIN claves_cortas cc ON cc.id = CAST(f.id_clave_corta AS UNSIGNED) WHERE {$where}");
@@ -116,6 +124,7 @@ final class FacturaAdministrador
                     f.status,
                     f.cancelado,
                     f.status_pago,
+                    f.metodo_pago,
                     f.status_error,
                     f.uuid,
                     f.fecha_timbrado,
@@ -129,15 +138,16 @@ final class FacturaAdministrador
                 LEFT JOIN claves_cortas cc ON cc.id = CAST(f.id_clave_corta AS UNSIGNED)
                 LEFT JOIN catalogo_monedas cm ON cm.id = f.moneda
                 WHERE {$where}
-                ORDER BY f.id DESC
-                LIMIT :limite OFFSET :desplazamiento";
+                ORDER BY f.id DESC" . ($exportar ? '' : ' LIMIT :limite OFFSET :desplazamiento');
 
         $consulta = $this->conexion->prepare($sql);
         foreach ($parametros as $clave => $valor) {
             $consulta->bindValue($clave, $valor, $clave === ':empresa_actual' ? PDO::PARAM_INT : PDO::PARAM_STR);
         }
-        $consulta->bindValue(':limite', $porPagina, PDO::PARAM_INT);
-        $consulta->bindValue(':desplazamiento', $desplazamiento, PDO::PARAM_INT);
+        if (!$exportar) {
+            $consulta->bindValue(':limite', $porPagina, PDO::PARAM_INT);
+            $consulta->bindValue(':desplazamiento', $desplazamiento, PDO::PARAM_INT);
+        }
         $consulta->execute();
 
         return [
@@ -188,7 +198,7 @@ final class FacturaAdministrador
     }
 
     /** @return array{0: array<int, string>, 1: array<string, string>} */
-    private function crearFiltros(string $tipo, string $buscar, string $fecha): array
+    private function crearFiltros(string $tipo, string $buscar, string $fecha, string $desde, string $hasta): array
     {
         $condiciones = [
             'f.razon = :empresa_actual',
@@ -201,9 +211,13 @@ final class FacturaAdministrador
 
         $buscar = trim($buscar);
         if ($buscar !== '') {
-            $condiciones[] = "(CONCAT(COALESCE(f.serie, ''), COALESCE(f.folio, '')) LIKE :buscar_folio OR c.nombre LIKE :buscar_nombre OR c.razon_social LIKE :buscar_razon OR c.rfc LIKE :buscar_rfc OR cc.razon_social LIKE :buscar_clave_razon OR cc.rfc LIKE :buscar_clave_rfc)";
+            $importe = self::importeBusqueda($buscar);
+            $filtroImporte = $importe === null ? '' : ' OR ABS(COALESCE(f.xml_total, f.total_factura, f.total_iva, 0) - :importe) < 0.005';
+            $condiciones[] = "(CONCAT(COALESCE(f.serie, ''), COALESCE(f.folio, '')) LIKE :buscar_folio OR f.uuid LIKE :buscar_uuid OR c.nombre LIKE :buscar_nombre OR c.razon_social LIKE :buscar_razon OR c.rfc LIKE :buscar_rfc OR cc.razon_social LIKE :buscar_clave_razon OR cc.rfc LIKE :buscar_clave_rfc{$filtroImporte})";
             $valorBusqueda = '%' . $buscar . '%';
             $parametros[':buscar_folio'] = $valorBusqueda;
+            $parametros[':buscar_uuid'] = $valorBusqueda;
+            if ($importe !== null) $parametros[':importe'] = $importe;
             $parametros[':buscar_nombre'] = $valorBusqueda;
             $parametros[':buscar_razon'] = $valorBusqueda;
             $parametros[':buscar_rfc'] = $valorBusqueda;
@@ -215,7 +229,31 @@ final class FacturaAdministrador
             $condiciones[] = 'f.fecha = :fecha';
             $parametros[':fecha'] = $fecha;
         }
+        if (self::fechaValida($desde) !== '') {
+            $condiciones[] = 'f.fecha >= :desde';
+            $parametros[':desde'] = $desde;
+        }
+        if (self::fechaValida($hasta) !== '') {
+            $condiciones[] = 'f.fecha < DATE_ADD(:hasta, INTERVAL 1 DAY)';
+            $parametros[':hasta'] = $hasta;
+        }
 
         return [$condiciones, $parametros];
+    }
+
+    public static function importeBusqueda(string $buscar): ?string
+    {
+        $importe = trim($buscar, " \t\n\r\0\x0B$");
+        if (!preg_match('/^(?:[0-9]{1,12}|[0-9]{1,3}(?:,[0-9]{3}){1,3})(?:\.[0-9]{1,2})?$/D', $importe)) {
+            return null;
+        }
+        return str_replace(',', '', $importe);
+    }
+
+    public static function fechaValida(mixed $valor): string
+    {
+        if (!is_string($valor) || $valor === '' || str_contains($valor, "\0")) return '';
+        $fecha = DateTimeImmutable::createFromFormat('!Y-m-d', $valor);
+        return $fecha && $fecha->format('Y-m-d') === $valor ? $valor : '';
     }
 }

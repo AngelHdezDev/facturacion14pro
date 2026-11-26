@@ -45,41 +45,9 @@ final class ComplementoPagoTimbradoServicio
                 return ['uuid' => $metadatos['uuid'], 'ambiente' => 'recuperado'];
             }
 
-            $relaciones = $this->obtenerRelaciones($id, $empresa);
-            $localizador = new FacturaDocumentoLocalizador($this->raiz);
-            foreach ($relaciones as &$relacion) {
-                if ((int) $relacion['factura_empresa'] !== $empresa
-                    || (int) ($relacion['cancelado'] ?? 0) !== 0
-                    || (int) ($relacion['desactivado'] ?? 0) !== 0
-                    || strtoupper(trim((string) $relacion['factura_uuid'])) !== strtoupper(trim((string) $relacion['uuid_rel']))) {
-                    throw new ComplementoPagoXmlException('Una factura relacionada está cancelada, desactivada o cambió de UUID.');
-                }
-                $xml = $localizador->obtenerXml((int) $relacion['id_factura'], $relacion);
-                if ($xml === null) {
-                    throw new ComplementoPagoXmlException('No se encontró el XML timbrado de la factura ' . (int) $relacion['id_factura'] . '.');
-                }
-                $relacion['xml_origen'] = $xml;
-            }
-            unset($relacion);
-            $fechaEmision = (new DateTimeImmutable('now'))->format('Y-m-d\TH:i:s');
-            $fechaPago = (new DateTimeImmutable((string) $complemento['fecha_pago']))->format('Y-m-d\TH:i:s');
-            $datos = [
-                'serie' => trim((string) ($complemento['serie'] ?? '')),
-                'folio' => (string) $complemento['folio'], 'fecha_emision' => $fechaEmision,
-                'fecha_pago' => $fechaPago, 'monto_total' => (string) $complemento['total_factura'],
-                'forma_pago' => str_pad(trim((string) $complemento['forma_clave']), 2, '0', STR_PAD_LEFT),
-                'emisor_rfc' => strtoupper(trim((string) $complemento['emisor_rfc'])),
-                'emisor_nombre' => trim((string) $complemento['emisor_nombre']),
-                'emisor_cp' => trim((string) $complemento['emisor_cp']),
-                'emisor_regimen' => substr(trim((string) $complemento['emisor_regimen']), 0, 3),
-                'receptor_rfc' => strtoupper(trim((string) $complemento['receptor_rfc'])),
-                'receptor_nombre' => trim((string) $complemento['receptor_nombre']),
-                'receptor_cp' => trim((string) $complemento['receptor_cp']),
-                'receptor_regimen' => (string) $complemento['receptor_regimen'],
-            ];
-            $xmlSinFirma = (new ComplementoPagoXmlGenerador())->generar($datos, $relaciones);
+            $xmlSinFirma = $this->generarXml($complemento, $empresa);
             try {
-                $resultado = $servicioPac->timbrarXml($xmlSinFirma, $datos['emisor_rfc'],
+                $resultado = $servicioPac->timbrarXml($xmlSinFirma, strtoupper(trim((string) $complemento['emisor_rfc'])),
                     trim((string) $complemento['usuario_pac']), (string) $complemento['password_pac']);
             } catch (CfdiTimbradoException $error) {
                 $this->registrarError($id, $empresa, $error->getMessage());
@@ -106,6 +74,53 @@ final class ComplementoPagoTimbradoServicio
             $liberar = $this->conexion->prepare('SELECT RELEASE_LOCK(:nombre)');
             $liberar->execute([':nombre' => $nombreBloqueo]);
         }
+    }
+
+    public function vistaXmlPendiente(int $id, int $empresa, int $usuario): string
+    {
+        $complemento = $this->obtenerPendiente($id, $empresa, $usuario);
+        if (trim((string) $complemento['uuid']) !== '') {
+            throw new ComplementoPagoXmlException('El complemento ya tiene un XML timbrado.');
+        }
+        return $this->generarXml($complemento, $empresa);
+    }
+
+    private function generarXml(array $complemento, int $empresa): string
+    {
+        $id = (int) $complemento['id'];
+        $relaciones = $this->obtenerRelaciones($id, $empresa);
+        $localizador = new FacturaDocumentoLocalizador($this->raiz);
+        foreach ($relaciones as &$relacion) {
+            if ((int) $relacion['factura_empresa'] !== $empresa
+                || (int) ($relacion['cancelado'] ?? 0) !== 0
+                || (int) ($relacion['desactivado'] ?? 0) !== 0
+                || strtoupper(trim((string) $relacion['factura_uuid'])) !== strtoupper(trim((string) $relacion['uuid_rel']))) {
+                throw new ComplementoPagoXmlException('Una factura relacionada está cancelada, desactivada o cambió de UUID.');
+            }
+            $xml = $localizador->obtenerXml((int) $relacion['id_factura'], $relacion);
+            if ($xml === null) {
+                throw new ComplementoPagoXmlException('No se encontró el XML timbrado de la factura ' . (int) $relacion['id_factura'] . '.');
+            }
+            $relacion['xml_origen'] = $xml;
+        }
+        unset($relacion);
+        $fechaEmision = (new DateTimeImmutable('now'))->format('Y-m-d\TH:i:s');
+        $fechaPago = (new DateTimeImmutable((string) $complemento['fecha_pago']))->format('Y-m-d\TH:i:s');
+        $datos = [
+            'serie' => trim((string) ($complemento['serie'] ?? '')),
+            'folio' => (string) $complemento['folio'], 'fecha_emision' => $fechaEmision,
+            'fecha_pago' => $fechaPago, 'monto_total' => (string) $complemento['total_factura'],
+            'forma_pago' => str_pad(trim((string) $complemento['forma_clave']), 2, '0', STR_PAD_LEFT),
+            'emisor_rfc' => strtoupper(trim((string) $complemento['emisor_rfc'])),
+            'emisor_nombre' => trim((string) $complemento['emisor_nombre']),
+            'emisor_cp' => trim((string) $complemento['emisor_cp']),
+            'emisor_regimen' => substr(trim((string) $complemento['emisor_regimen']), 0, 3),
+            'receptor_rfc' => strtoupper(trim((string) $complemento['receptor_rfc'])),
+            'receptor_nombre' => trim((string) $complemento['receptor_nombre']),
+            'receptor_cp' => trim((string) $complemento['receptor_cp']),
+            'receptor_regimen' => (string) $complemento['receptor_regimen'],
+        ];
+        return (new ComplementoPagoXmlGenerador())->generar($datos, $relaciones);
     }
 
     /** @return array<string,mixed> */

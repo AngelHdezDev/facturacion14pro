@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 require_once __DIR__ . '/FacturaAdministrador.php';
+require_once __DIR__ . '/RazonSocialVisible.php';
 
 final class FacturaVistaAdministrador
 {
@@ -12,7 +13,7 @@ final class FacturaVistaAdministrador
 
     /**
      * @param array<string, mixed> $filtros
-     * @return array{filas: array<int, array<string, string>>, paginacion: array<string, int>, resumen: array<string, int|float>}
+     * @return array{filas: array<int, array<string, string|bool>>, paginacion: array<string, int>, resumen: array<string, int|float>}
      */
     public function cargar(string $tipo, array $filtros): array
     {
@@ -22,7 +23,9 @@ final class FacturaVistaAdministrador
             max(1, (int) ($filtros['pagina'] ?? 1)),
             10,
             trim((string) ($filtros['buscar'] ?? '')),
-            trim((string) ($filtros['fecha'] ?? ''))
+            FacturaAdministrador::fechaValida($filtros['fecha'] ?? ''),
+            FacturaAdministrador::fechaValida($filtros['desde'] ?? ''),
+            FacturaAdministrador::fechaValida($filtros['hasta'] ?? '')
         );
 
         return [
@@ -38,11 +41,11 @@ final class FacturaVistaAdministrador
     }
 
     /** @param array<string, mixed> $fila
-     *  @return array<string, string>
+     *  @return array<string, string|bool>
      */
     private function formatearFila(array $fila, string $tipo): array
     {
-        $cliente = trim((string) ($fila['cliente'] ?? 'Cliente sin nombre'), " \t\n\r\0\x0B\"");
+        $cliente = RazonSocialVisible::formatear(trim((string) ($fila['cliente'] ?? 'Cliente sin nombre'), " \t\n\r\0\x0B\""));
         $statusError = trim((string) ($fila['status_error'] ?? ''));
         $esError = strtolower((string) ($fila['status'] ?? '')) === 'error' || $statusError !== '';
         $esCancelada = !empty($fila['cancelado']) || str_contains(strtolower((string) ($fila['status'] ?? '')), 'cancel');
@@ -75,6 +78,7 @@ final class FacturaVistaAdministrador
             'status' => $estado,
             'color' => $color,
             'uuid' => strlen($uuid) > 14 ? substr($uuid, 0, 8) . '…' . substr($uuid, -4) : $uuid,
+            'es_ppd' => $uuid !== '' && (int) ($fila['metodo_pago'] ?? 0) === 2,
         ];
     }
 

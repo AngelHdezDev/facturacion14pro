@@ -2,6 +2,8 @@
 
 declare(strict_types=1);
 
+require_once __DIR__ . '/FacturaAdministrador.php';
+
 final class ComplementoPagoConsulta
 {
     public function __construct(private PDO $conexion, private int $empresa)
@@ -12,7 +14,7 @@ final class ComplementoPagoConsulta
     }
 
     /** @return array{filas:array<int,array<string,mixed>>,total:int,pagina:int,paginas:int,por_pagina:int} */
-    public function listar(string $buscar, string $fechaDesde, string $fechaHasta, int $pagina, int $porPagina = 25): array
+    public function listar(string $buscar, string $fechaDesde, string $fechaHasta, int $pagina, int $porPagina = 25, bool $exportar = false): array
     {
         $porPagina = max(1, min(50, $porPagina));
         $pagina = max(1, $pagina);
@@ -28,16 +30,19 @@ final class ComplementoPagoConsulta
         $consulta = $this->conexion->prepare(
             'SELECT fc.id, fc.serie AS serie_complemento, fc.folio AS folio_complemento,
                     fc.uuid, fc.status, fc.total_factura, fc.fecha_pago,
+                    CASE WHEN fc.cadena IN (\'4\', \'T\', \'T0\', \'SV\') THEN fc.cadena ELSE \'\' END AS cadena,
                     COALESCE(NULLIF(cc.razon_social, \'\'), NULLIF(c.razon_social, \'\'), NULLIF(c.nombre, \'\'), CONCAT(\'Cliente #\', fc.nombre)) AS cliente,
                     rel.facturas_count, rel.monto_pagado,
                     rc.serie AS serie_factura, rc.folio AS folio_factura,
                     CASE WHEN f.id IS NULL THEN 0 ELSE 1 END AS factura_disponible
              ' . $this->tablasListado() . ' WHERE ' . $where . '
-             ORDER BY fc.id DESC LIMIT :limite OFFSET :desplazamiento'
+             ORDER BY fc.id DESC' . ($exportar ? '' : ' LIMIT :limite OFFSET :desplazamiento')
         );
         $this->vincular($consulta, $parametros);
-        $consulta->bindValue(':limite', $porPagina, PDO::PARAM_INT);
-        $consulta->bindValue(':desplazamiento', ($pagina - 1) * $porPagina, PDO::PARAM_INT);
+        if (!$exportar) {
+            $consulta->bindValue(':limite', $porPagina, PDO::PARAM_INT);
+            $consulta->bindValue(':desplazamiento', ($pagina - 1) * $porPagina, PDO::PARAM_INT);
+        }
         $consulta->execute();
         return ['filas' => $consulta->fetchAll(PDO::FETCH_ASSOC), 'total' => $total,
             'pagina' => $pagina, 'paginas' => $paginas, 'por_pagina' => $porPagina];
@@ -52,7 +57,7 @@ final class ComplementoPagoConsulta
         $consulta = $this->conexion->prepare(
             'SELECT fc.id, fc.serie AS serie_complemento, fc.folio AS folio_complemento,
                     fc.uuid, fc.status, fc.status_error, fc.fecha AS fecha_complemento, fc.fecha_timbrado,
-                    fc.fecha_pago, fc.total_factura, fc.nombre AS cliente_id,
+                    fc.fecha_pago, fc.total_factura, fc.cadena, fc.nombre AS cliente_id,
                     COALESCE(NULLIF(cc.razon_social, \'\'), NULLIF(c.razon_social, \'\'), NULLIF(c.nombre, \'\'), CONCAT(\'Cliente #\', fc.nombre)) AS cliente
              ' . $this->tablasBase() . ' WHERE fc.razon = :empresa AND fc.id = :id LIMIT 1'
         );
@@ -85,6 +90,34 @@ final class ComplementoPagoConsulta
         return $consulta->fetchAll(PDO::FETCH_ASSOC);
     }
 
+    public function facturaConComplementos(int $id): ?array
+    {
+        $consulta = $this->conexion->prepare(
+            "SELECT f.id, f.serie, f.folio, f.uuid, f.total_iva, f.cancelado, f.status,
+                    f.nombre AS cliente_id, cc.id AS perfil_id, cc.razon_social AS receptor
+             FROM facturas f
+             LEFT JOIN claves_cortas cc ON cc.id = CAST(f.id_clave_corta AS UNSIGNED) AND cc.id_cliente = f.nombre
+             WHERE f.id = :id AND f.razon = :empresa AND f.metodo_pago = 2
+               AND f.desactivado IS NULL AND TRIM(COALESCE(f.uuid, '')) <> ''"
+        );
+        $consulta->execute(['id' => $id, 'empresa' => $this->empresa]);
+        $factura = $consulta->fetch(PDO::FETCH_ASSOC);
+        if (!$factura) return null;
+
+        $consulta = $this->conexion->prepare(
+            "SELECT r.num_pago, r.fecha_pago, r.monto, r.saldo, r.restante,
+                    fc.id, fc.serie, fc.folio, fc.uuid, fc.status
+             FROM facturar_rel_complementos r
+             INNER JOIN facturas_complementos fc ON fc.id = r.id_complemento AND fc.razon = :empresa
+             WHERE r.id_factura = :id ORDER BY r.num_pago, r.id"
+        );
+        $consulta->execute(['id' => $id, 'empresa' => $this->empresa]);
+        $factura['complementos'] = $consulta->fetchAll(PDO::FETCH_ASSOC);
+        $factura['pagado'] = round(array_sum(array_column($factura['complementos'], 'monto')), 2);
+        $factura['saldo'] = max(0, round((float) $factura['total_iva'] - $factura['pagado'], 2));
+        return $factura;
+    }
+
     private function tablasBase(): string
     {
         return 'FROM facturas_complementos fc
@@ -112,12 +145,15 @@ final class ComplementoPagoConsulta
         $parametros = [':empresa' => $this->empresa];
         $buscar = trim($buscar);
         if ($buscar !== '') {
+            $importe = FacturaAdministrador::importeBusqueda($buscar);
+            $filtroImporte = $importe === null ? '' : ' OR ABS(fc.total_factura - :importe) < 0.005';
             $condiciones[] = '(fc.uuid LIKE :uuid OR fc.folio LIKE :folio_complemento
-                OR cc.razon_social LIKE :razon OR c.nombre LIKE :cliente
+                OR cc.razon_social LIKE :razon OR c.nombre LIKE :cliente OR cc.rfc LIKE :rfc
                 OR EXISTS (SELECT 1 FROM facturar_rel_complementos rcb
                            WHERE rcb.id_complemento = fc.id
-                             AND (rcb.folio LIKE :folio_factura OR rcb.uuid_rel LIKE :uuid_rel)))';
-            foreach ([':uuid', ':folio_complemento', ':razon', ':cliente', ':folio_factura', ':uuid_rel'] as $clave) {
+                             AND (rcb.folio LIKE :folio_factura OR rcb.uuid_rel LIKE :uuid_rel))' . $filtroImporte . ')';
+            if ($importe !== null) $parametros[':importe'] = $importe;
+            foreach ([':uuid', ':folio_complemento', ':razon', ':cliente', ':rfc', ':folio_factura', ':uuid_rel'] as $clave) {
                 $parametros[$clave] = '%' . $buscar . '%';
             }
         }

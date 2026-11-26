@@ -2,6 +2,8 @@
 
 declare(strict_types=1);
 
+require_once __DIR__ . '/FacturaDeposito.php';
+
 final class CfdiTimbradoException extends RuntimeException
 {
 }
@@ -73,6 +75,20 @@ final class CfdiTimbradoServicio
             $xmlSinFirma = is_file($rutaSinFirma) ? file_get_contents($rutaSinFirma) : false;
             if (!is_string($xmlSinFirma) || trim($xmlSinFirma) === '') {
                 throw new CfdiTimbradoException('No se encontró el XML previo de la factura.');
+            }
+            $deposito = FacturaDeposito::buscar($this->conexion, (int) $factura['id_pago'], $empresaId, $facturaId);
+            if ($deposito !== null) {
+                $documento = new DOMDocument();
+                if (!$documento->loadXML($xmlSinFirma, LIBXML_NONET | LIBXML_NOERROR | LIBXML_NOWARNING)
+                    || $documento->documentElement === null || $documento->doctype !== null) {
+                    throw new CfdiTimbradoException('No fue posible validar el total del XML contra el depósito.');
+                }
+                $errorDeposito = FacturaDeposito::error(
+                    $deposito,
+                    (float) $documento->documentElement->getAttribute('Total'),
+                    $documento->documentElement->getAttribute('Moneda')
+                );
+                if ($errorDeposito !== null) throw new CfdiTimbradoException($errorDeposito);
             }
 
             $ambiente = $this->obtenerAmbiente();
@@ -225,7 +241,7 @@ final class CfdiTimbradoServicio
     private function obtenerFacturaYCredenciales(int $facturaId, int $empresaId): array
     {
         $consulta = $this->conexion->prepare(
-            'SELECT f.id, f.uuid, f.fecha_timbrado, f.hora_timbrado,
+            'SELECT f.id, f.uuid, f.fecha_timbrado, f.hora_timbrado, f.id_pago,
                     e.rfc, e.usuario AS usuario_pac, e.password_r AS password_pac
              FROM facturas f
              INNER JOIN empresas e ON e.id = f.razon

@@ -191,6 +191,17 @@ final class ComplementoDocumentoServicio
             }
         }
 
+        $xml = $this->obtenerXml($complemento);
+        if ($xml !== null) {
+            try {
+                require_once __DIR__ . '/ComplementoPdfLocal.php';
+                $pdf = (new ComplementoPdfLocal())->generar($xml);
+                if ($pdf !== null) return $pdf;
+            } catch (Throwable $error) {
+                error_log('PDF local de complemento #' . $id . ': ' . $error->getMessage());
+            }
+        }
+
         foreach (self::FUENTES_PDF as $base) {
             $contenido = $this->descargar($base . $id, 15728640, 10);
             if ($contenido !== null && str_starts_with($contenido, '%PDF-')) {

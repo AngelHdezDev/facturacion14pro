@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/Autenticacion.php';
 require_once __DIR__ . '/ComplementoPagoAdministrador.php';
+require_once __DIR__ . '/RazonSocialVisible.php';
 Autenticacion::exigirApi();
 
 header('Content-Type: application/json; charset=utf-8');
@@ -48,14 +49,16 @@ function respuestaErrorBaseComplemento(PDOException $error, string $etapa): arra
 }
 
 try {
-    $administrador = new ComplementoPagoAdministrador(Conexion::obtener());
+    $conexion = Conexion::obtener();
     if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'GET') {
         $accion = (string) ($_GET['accion'] ?? '');
         $clienteId = filter_input(INPUT_GET, 'cliente_id', FILTER_VALIDATE_INT) ?: 0;
         $perfilId = filter_input(INPUT_GET, 'perfil_id', FILTER_VALIDATE_INT) ?: 0;
         $pagoId = filter_input(INPUT_GET, 'pago_id', FILTER_VALIDATE_INT) ?: 0;
+        $administrador = new ComplementoPagoAdministrador($conexion, $pagoId);
+        if ($pagoId > 0 && $accion === 'uuid') $administrador->movimientoDisponible($pagoId);
         $datos = match ($accion) {
-            'empresa' => ['empresa_id' => SesionEmpresa::empresaActual()],
+            'empresa' => ['empresa_id' => $administrador->empresaId()],
             'perfiles' => $administrador->perfilesConDisponibilidad($clienteId, $pagoId),
             'facturas' => $administrador->facturasDisponibles($clienteId, $perfilId, $pagoId),
             'uuid' => $administrador->facturaPorUuid($clienteId, $perfilId, (string) ($_GET['uuid'] ?? '')),
@@ -64,7 +67,7 @@ try {
         if ($accion === 'perfiles') {
             foreach ($datos['perfiles'] as &$perfil) {
                 $razonSocial = (string) $perfil['razon_social'];
-                $perfil['razon_social'] = preg_replace_callback(
+                $legible = preg_replace_callback(
                     '/Ã[^\x00-\x7F]|Â[^\x00-\x7F]|â[^\x00-\x7F]{2}/u',
                     static function (array $coincidencia): string {
                         $reparado = @iconv('UTF-8', 'Windows-1252', $coincidencia[0]);
@@ -74,6 +77,7 @@ try {
                     },
                     $razonSocial
                 ) ?? $razonSocial;
+                $perfil['razon_social'] = RazonSocialVisible::formatear($legible);
             }
             unset($perfil);
         }
@@ -96,7 +100,8 @@ try {
         http_response_code(419);
         throw new ComplementoPagoValidacionException('La sesión del formulario expiró. Recarga la página.');
     }
-    $resultado = $administrador->guardarPendiente($datos);
+    $pagoId = filter_var($datos['pago_id'] ?? null, FILTER_VALIDATE_INT) ?: 0;
+    $resultado = (new ComplementoPagoAdministrador($conexion, $pagoId))->guardarPendiente($datos);
     echo json_encode(['ok' => true, 'complemento' => $resultado], JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
 } catch (JsonException $error) {
     http_response_code(400);

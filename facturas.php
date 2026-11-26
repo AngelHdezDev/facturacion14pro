@@ -5,10 +5,14 @@ $pageTitle = $mostrandoPrefacturas ? 'Prefacturas' : 'Facturas';
 $pageEyebrow = $mostrandoPrefacturas ? 'Facturas / Sin timbrar' : 'Facturas / CFDI emitidos';
 $activeModule = 'facturas';
 $activePage = 'facturas';
-$pageAction = '<div class="d-flex flex-wrap gap-2"><a class="btn btn-soft-secondary" href="complementos-pago.php"><i data-lucide="receipt-text" class="fs-18 me-1"></i>Complementos de pago</a><a class="btn btn-primary" href="facturar.php"><i data-lucide="plus" class="fs-18 me-1"></i>Nueva factura</a></div>';
 require_once __DIR__ . '/api/FacturaVistaAdministrador.php';
 require_once __DIR__ . '/api/Autenticacion.php';
 Autenticacion::exigirPagina();
+$pageAction = '<div class="d-flex flex-wrap gap-2">'
+    . '<a class="btn btn-soft-secondary" href="complementos-pago.php">Complementos de pago</a>'
+    . '<a class="btn btn-soft-secondary" href="movimientos-facturables.php">Facturar desde movimiento</a>'
+    . (Autenticacion::puedeAdministrarClientes() ? '<a class="btn btn-soft-secondary" href="importar-factura.php">Importar XML</a>' : '')
+    . '<a class="btn btn-primary" href="facturar.php"><i data-lucide="plus" class="fs-18 me-1"></i>Nueva factura</a></div>';
 $_SESSION['sat_status_csrf'] ??= bin2hex(random_bytes(32));
 $_SESSION['facturacion_csrf'] ??= bin2hex(random_bytes(32));
 $invoiceError = '';
@@ -141,7 +145,7 @@ $pageScripts = <<<'HTML'
                 await Swal.fire({
                     icon: 'success',
                     title: 'Prefactura timbrada',
-                    text: 'La prefactura ' + folio + ' se timbró correctamente. Folio fiscal: ' + (data.factura?.uuid || 'disponible en Facturas'),
+                    text: data.mensaje + ' Folio fiscal: ' + (data.factura?.uuid || 'disponible en Facturas'),
                     confirmButtonText: 'Ver facturas',
                     confirmButtonColor: '#16a34a',
                 });

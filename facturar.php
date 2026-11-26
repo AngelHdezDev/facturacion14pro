@@ -4,18 +4,31 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/api/FacturaPendienteAdministrador.php';
 require_once __DIR__ . '/api/Autenticacion.php';
+require_once __DIR__ . '/api/ComplementoPagoAdministrador.php';
 
 Autenticacion::exigirPagina();
 $_SESSION['facturacion_csrf'] ??= bin2hex(random_bytes(32));
 $facturaId = filter_input(INPUT_GET, 'id', FILTER_VALIDATE_INT) ?: 0;
 $modoEdicion = $facturaId > 0;
 $facturaPendiente = null;
+$pagoId = $modoEdicion ? 0 : (filter_input(INPUT_GET, 'pago_id', FILTER_VALIDATE_INT) ?: 0);
+$movimientoFactura = null;
 $facturacionError = '';
 try {
     $facturacion = new FacturacionAdministrador(Conexion::obtener());
     $contextoFactura = $facturacion->obtenerContexto();
+    if ($pagoId > 0) {
+        (new ComplementoMovimientoServicio())->obtenerDisponible(
+            Conexion::obtener(), $pagoId, SesionEmpresa::empresaActual(), Autenticacion::usuarioActualId(), false, true
+        );
+        $movimientoFactura = FacturaDeposito::buscar(Conexion::obtener(), $pagoId, SesionEmpresa::empresaActual());
+        if ($movimientoFactura === null) {
+            throw new ComplementoPagoValidacionException('No fue posible consultar el depósito.');
+        }
+    }
     if ($modoEdicion) {
         $facturaPendiente = (new FacturaPendienteAdministrador(Conexion::obtener()))->obtener($facturaId);
+        $movimientoFactura = $facturaPendiente['deposito'];
         $conceptosExistentes = [];
         foreach ($contextoFactura['conceptos'] as $concepto) {
             $conceptosExistentes[(int) $concepto['id']] = true;
@@ -26,6 +39,8 @@ try {
             }
         }
     }
+} catch (ComplementoPagoValidacionException $error) {
+    $facturacionError = $error->getMessage();
 } catch (Throwable $error) {
     $contextoFactura = ['emisor' => [], 'clientes' => [], 'conceptos' => [], 'catalogos' => []];
     $facturacionError = 'No fue posible cargar los datos necesarios para preparar la factura.';
@@ -141,6 +156,9 @@ require 'templates/page-start.php';
 <?php if ($facturacionError !== ''): ?>
     <div class="alert alert-danger"><i data-lucide="database-zap" class="fs-18 me-2"></i><?= htmlspecialchars($facturacionError) ?></div>
 <?php else: ?>
+    <?php if ($movimientoFactura): ?>
+        <div class="alert alert-info">Depósito del movimiento #<?= (int) $movimientoFactura['id'] ?> · $<?= number_format($movimientoFactura['monto'], 2) ?> <?= htmlspecialchars($movimientoFactura['moneda']) ?></div>
+    <?php endif; ?>
     <?php if ($modoEdicion): ?>
         <div class="alert alert-warning d-flex align-items-start gap-2">
             <i data-lucide="square-pen" class="fs-19 mt-1 flex-shrink-0"></i>
@@ -278,9 +296,15 @@ require 'templates/page-start.php';
                         <div class="d-flex justify-content-between mb-2"><span class="text-muted">ISR retenido</span><strong id="summaryWithholdingIsr" class="invoice-money text-danger">-$0.00</strong></div>
                         <div class="d-flex justify-content-between mb-3"><span class="text-muted">IVA retenido</span><strong id="summaryWithholdingVat" class="invoice-money text-danger">-$0.00</strong></div>
                         <div class="border-top pt-3 d-flex justify-content-between align-items-center"><span class="fw-semibold">Total</span><span id="summaryTotal" class="fs-3 fw-bold text-primary invoice-money">$0.00</span></div>
+                        <?php if ($movimientoFactura): ?>
+                            <div id="invoiceDepositAlert" class="alert mt-3 mb-0 d-none" role="status" aria-atomic="true">
+                                <strong id="invoiceDepositTitle" class="d-block"></strong>
+                                <span id="invoiceDepositDetail"></span>
+                            </div>
+                        <?php endif; ?>
                         <div class="alert alert-warning fs-13 mt-3 mb-3"><?= $modoEdicion ? 'Guardar actualizará únicamente esta factura pendiente.' : 'La validación no guardará la factura.' ?></div>
                         <div class="d-flex gap-2">
-                            <button id="validateButton" type="submit" class="btn btn-primary flex-fill" data-emisor-completo="<?= !empty($emisor['completo']) ? '1' : '0' ?>" <?= $modoEdicion || empty($emisor['completo']) ? 'disabled' : '' ?>><i data-lucide="<?= $modoEdicion ? 'save' : 'file-check-2' ?>" class="fs-17 me-1"></i><?= $modoEdicion ? 'Guardar cambios' : 'Validar y previsualizar' ?></button>
+                            <button id="validateButton" type="submit" class="btn btn-primary flex-fill" data-emisor-completo="<?= !empty($emisor['completo']) ? '1' : '0' ?>" <?= $modoEdicion || $movimientoFactura || empty($emisor['completo']) ? 'disabled' : '' ?>><i data-lucide="<?= $modoEdicion ? 'save' : 'file-check-2' ?>" class="fs-17 me-1"></i><?= $modoEdicion ? 'Guardar cambios' : 'Validar y previsualizar' ?></button>
                             <?php if ($modoEdicion): ?>
                                 <button id="stampPendingButton" type="button" class="btn btn-outline-primary flex-fill" disabled><i data-lucide="badge-check" class="fs-17 me-1"></i>Timbrar</button>
                             <?php endif; ?>
@@ -320,6 +344,8 @@ require 'templates/page-start.php';
 
 <?php
 $configuracionJs = json_encode([
+    'pagoId' => $modoEdicion ? 0 : (int) ($movimientoFactura['id'] ?? 0),
+    'deposito' => $movimientoFactura,
     'csrf' => (string) $_SESSION['facturacion_csrf'],
     'conceptos' => $conceptos,
     'edicion' => $modoEdicion ? $facturaPendiente : null,
@@ -363,6 +389,9 @@ $pageScripts = $facturacionError === '' ? '<script>window.facturacionConfig=' . 
     const emptyItems = document.getElementById('emptyItems');
     const messages = document.getElementById('invoiceMessages');
     const validateButton = document.getElementById('validateButton');
+    const invoiceDepositAlert = document.getElementById('invoiceDepositAlert');
+    const invoiceDepositTitle = document.getElementById('invoiceDepositTitle');
+    const invoiceDepositDetail = document.getElementById('invoiceDepositDetail');
     const saveInvoiceButton = document.getElementById('saveInvoiceButton');
     const savePrefacturaButton = document.getElementById('savePrefacturaButton');
     const downloadEditedPrefacturaButton = document.getElementById('downloadEditedPrefacturaButton');
@@ -384,6 +413,9 @@ $pageScripts = $facturacionError === '' ? '<script>window.facturacionConfig=' . 
     let savingEdit = false;
     let stampingEdit = false;
     let stampResultUncertain = false;
+    let validatingInvoice = false;
+    let depositoCoincide = !config.deposito;
+    let excesoDepositoNotificado = false;
     let lastImmediatePaymentForm = [...paymentFormSelect.options].find(option => option.selected && !['30', '99'].includes(option.dataset.clave))?.value
         || [...paymentFormSelect.options].find(option => !['30', '99'].includes(option.dataset.clave))?.value || '';
 
@@ -427,9 +459,44 @@ $pageScripts = $facturacionError === '' ? '<script>window.facturacionConfig=' . 
         bootstrap.Modal.getOrCreateInstance(previewModalElement).hide();
     }
 
-    function money(value) {
-        const currency = selectedCode(currencySelect) || 'MXN';
+    function money(value, currency = selectedCode(currencySelect) || 'MXN') {
         return new Intl.NumberFormat('es-MX', {style: 'currency', currency: currency}).format(Number(value) || 0);
+    }
+
+    function unidadesRedondeadas(value, factor) {
+        const absoluto = Math.abs(value);
+        return Math.sign(value) * Math.round((absoluto + absoluto * Number.EPSILON) * factor);
+    }
+
+    function actualizarAvisoDeposito(totalCentavos) {
+        if (!config.deposito) return;
+        const {monto, moneda} = config.deposito;
+        const monedaFactura = selectedCode(currencySelect) || 'MXN';
+        const mismaMoneda = monedaFactura === moneda;
+        const diferencia = unidadesRedondeadas(monto, 100) - totalCentavos;
+        depositoCoincide = mismaMoneda && diferencia === 0 && totalCentavos > 0;
+        const importe = money(Math.abs(diferencia) / 100, moneda);
+        const titulo = !mismaMoneda ? 'Selecciona la moneda del depósito (' + moneda + ')'
+            : depositoCoincide ? 'El total coincide con el depósito'
+                : diferencia < 0 ? 'El total excede el depósito por ' + importe
+                    : 'Faltan ' + importe + ' en el total de la factura';
+        const detalle = 'Depósito: ' + money(monto, moneda) + ' ' + moneda
+            + ' · Total de la factura: ' + money(totalCentavos / 100, monedaFactura) + ' ' + monedaFactura;
+        invoiceDepositAlert.classList.remove('d-none');
+        invoiceDepositAlert.classList.toggle('alert-success', depositoCoincide);
+        invoiceDepositAlert.classList.toggle('alert-danger', !mismaMoneda || diferencia < 0);
+        invoiceDepositAlert.classList.toggle('alert-warning', mismaMoneda && diferencia > 0);
+        if (invoiceDepositTitle.textContent !== titulo) invoiceDepositTitle.textContent = titulo;
+        if (invoiceDepositDetail.textContent !== detalle) invoiceDepositDetail.textContent = detalle;
+        updateSaveAvailability();
+
+        if (!mismaMoneda || diferencia >= 0) excesoDepositoNotificado = false;
+        if (mismaMoneda && diferencia < 0 && !excesoDepositoNotificado
+            && (!editing || originalEditSnapshot !== null)) {
+            excesoDepositoNotificado = true;
+            if (window.Swal) Swal.fire({icon: 'error', title: titulo, text: detalle, confirmButtonText: 'Revisar importes'});
+            else window.alert(titulo + '\n\n' + detalle);
+        }
     }
 
     function formatUnitPrice(value) {
@@ -760,28 +827,27 @@ $pageScripts = $facturacionError === '' ? '<script>window.facturacionConfig=' . 
         const quantity = Number(row.querySelector('.item-quantity').value) || 0;
         const price = netUnitPrice(row);
         const discount = Number(row.querySelector('.item-discount').value) || 0;
-        const subtotal = quantity * price;
-        const base = Math.max(0, subtotal - discount);
+        const subtotal = unidadesRedondeadas(quantity * price, 1e6) / 1e6;
+        const base = unidadesRedondeadas(Math.max(0, subtotal - discount), 1e6) / 1e6;
         const taxRate = vatRateForConcept(concept);
-        const tax = concept?.objeto_impuesto === '02' ? base * (taxRate / 100) : 0;
-        return {concept, quantity, price, discount, subtotal, taxRate, tax, total: base + tax};
+        const tax = concept?.objeto_impuesto === '02' ? unidadesRedondeadas(base * (taxRate / 100), 1e6) / 1e6 : 0;
+        return {concept, discount, subtotal, base, tax, total: base + tax};
     }
 
     function calculate() {
-        let subtotal = 0, discount = 0, tax = 0, withholdingIsr = 0, withholdingVat = 0, total = 0;
+        let subtotal = 0, discount = 0, tax = 0, withholdingIsr = 0, withholdingVat = 0;
         const withholdingIsrRate = isCompleteInvoice() && includeWithholdingIsr.checked ? Number(withholdingIsrInput.value) || 0 : 0;
         const withholdingVatRate = isCompleteInvoice() && includeWithholdingVat.checked ? Number(withholdingVatInput.value) || 0 : 0;
         [...itemsBody.rows].forEach(row => {
             const values = rowValues(row);
-            const taxableBase = values.concept?.objeto_impuesto === '02' ? Math.max(0, values.subtotal - values.discount) : 0;
-            const rowWithholdingIsr = taxableBase * withholdingIsrRate / 100;
-            const rowWithholdingVat = taxableBase * withholdingVatRate / 100;
+            const taxableBase = values.concept?.objeto_impuesto === '02' ? values.base : 0;
+            const rowWithholdingIsr = unidadesRedondeadas(taxableBase * withholdingIsrRate / 100, 1e6) / 1e6;
+            const rowWithholdingVat = unidadesRedondeadas(taxableBase * withholdingVatRate / 100, 1e6) / 1e6;
             subtotal += values.subtotal;
             discount += values.discount;
             tax += values.tax;
             withholdingIsr += rowWithholdingIsr;
             withholdingVat += rowWithholdingVat;
-            total += values.total - rowWithholdingIsr - rowWithholdingVat;
             /* Mostrar valores por partida si se reactivan las columnas de la tabla:
             row.querySelector('.item-subtotal').textContent = money(values.subtotal);
             row.querySelector('.item-tax').textContent = money(values.tax);
@@ -793,7 +859,10 @@ $pageScripts = $facturacionError === '' ? '<script>window.facturacionConfig=' . 
         document.getElementById('summaryTax').textContent = money(tax);
         document.getElementById('summaryWithholdingIsr').textContent = '-' + money(withholdingIsr);
         document.getElementById('summaryWithholdingVat').textContent = '-' + money(withholdingVat);
-        document.getElementById('summaryTotal').textContent = money(total);
+        const totalCentavos = unidadesRedondeadas(subtotal, 100) - unidadesRedondeadas(discount, 100)
+            + unidadesRedondeadas(tax, 100) - unidadesRedondeadas(withholdingIsr, 100) - unidadesRedondeadas(withholdingVat, 100);
+        document.getElementById('summaryTotal').textContent = money(totalCentavos / 100);
+        actualizarAvisoDeposito(totalCentavos);
     }
 
     function conceptChanged(row, resetValues = true) {
@@ -821,6 +890,7 @@ $pageScripts = $facturacionError === '' ? '<script>window.facturacionConfig=' . 
             csrf: config.csrf,
             tipo_factura: isCompleteInvoice() ? 'completa' : 'sencilla',
             factura_id: editing?.id || 0,
+            pago_id: config.pagoId,
             huella: editing?.huella || '',
             fecha: document.getElementById('invoiceDate').dataset.dateIso,
             cliente_id: Number(clientIdInput.value),
@@ -853,9 +923,19 @@ $pageScripts = $facturacionError === '' ? '<script>window.facturacionConfig=' . 
     }
 
     function updateSaveAvailability() {
-        if (!editing || originalEditSnapshot === null) return;
+        const unavailable = validateButton.dataset.emisorCompleto !== '1' || savingEdit || stampingEdit
+            || validatingInvoice || !depositoCoincide;
+        if (!editing) {
+            validateButton.disabled = unavailable;
+            if (validatedPayload && (!depositoCoincide || editSnapshot(validatedPayload) !== editSnapshot())) {
+                validatedPayload = null;
+                saveInvoiceButton.disabled = true;
+                savePrefacturaButton.disabled = true;
+            }
+            return;
+        }
+        if (originalEditSnapshot === null) return;
         const dirty = editSnapshot() !== originalEditSnapshot;
-        const unavailable = validateButton.dataset.emisorCompleto !== '1' || savingEdit || stampingEdit;
         validateButton.disabled = unavailable || !dirty;
         stampPendingButton.disabled = unavailable || dirty || stampResultUncertain;
         stampPendingHint.classList.toggle('d-none', !dirty);
@@ -867,15 +947,16 @@ $pageScripts = $facturacionError === '' ? '<script>window.facturacionConfig=' . 
             : '<div class="alert alert-danger"><strong>La estructura todavía contiene errores.</strong></div>';
         const errors = result.errores.length ? '<div class="alert alert-danger"><ul class="mb-0">' + result.errores.map(error => '<li>' + escapeHtml(error) + '</li>').join('') + '</ul></div>' : '';
         const warnings = '<div class="alert alert-warning"><ul class="mb-0">' + result.advertencias.map(warning => '<li>' + escapeHtml(warning) + '</li>').join('') + '</ul></div>';
-        const receiver = result.receptor || {};
+        const receiver = {...result.receptor};
+        receiver.nombre = profiles.get(String(receiver.perfil_id))?.razon_social || receiver.nombre;
         const rows = result.partidas.map(item => '<tr><td>' + item.numero + '</td><td><span class="font-monospace">' + escapeHtml(item.clave_prod_serv) + '</span><small class="d-block text-muted">' + escapeHtml(item.descripcion) + '</small></td><td>' + escapeHtml(item.clave_unidad) + '</td><td class="text-end">' + item.cantidad + '</td><td class="text-end">' + money(item.valor_unitario) + '</td><td class="text-end">' + money(item.iva) + '</td><td class="text-end fw-semibold">' + money(item.total) + '</td></tr>').join('');
         previewContent.innerHTML = status + errors + warnings +
             '<div class="row g-3 mb-4"><div class="col-md-6"><div class="border rounded-3 p-3 h-100"><small class="text-uppercase text-muted">Emisor</small><h6 class="mt-2">' + escapeHtml(result.emisor.nombre) + '</h6><div class="font-monospace">' + escapeHtml(result.emisor.rfc) + '</div><div>Régimen ' + escapeHtml(result.emisor.regimen_fiscal) + '</div></div></div>' +
             '<div class="col-md-6"><div class="border rounded-3 p-3 h-100"><small class="text-uppercase text-muted">Receptor</small><h6 class="mt-2">' + escapeHtml(receiver.nombre || 'Sin receptor válido') + '</h6><div class="font-monospace">' + escapeHtml(receiver.rfc || '—') + '</div><div>Régimen ' + escapeHtml(receiver.regimen_fiscal || '—') + ' · CP ' + escapeHtml(receiver.domicilio_fiscal || '—') + '</div></div></div></div>' +
             '<div class="table-responsive"><table class="table"><thead><tr><th>#</th><th>Concepto</th><th>Unidad</th><th class="text-end">Cantidad</th><th class="text-end">Precio</th><th class="text-end">IVA</th><th class="text-end">Total</th></tr></thead><tbody>' + rows + '</tbody></table></div>' +
             '<div class="row justify-content-end"><div class="col-md-5"><div class="border rounded-3 p-3"><div class="d-flex justify-content-between"><span>Subtotal</span><strong>' + money(result.comprobante.subtotal) + '</strong></div><div class="d-flex justify-content-between"><span>Descuento</span><strong>-' + money(result.comprobante.descuento) + '</strong></div><div class="d-flex justify-content-between"><span>IVA trasladado</span><strong>' + money(result.comprobante.iva) + '</strong></div><div class="d-flex justify-content-between"><span>ISR retenido</span><strong>-' + money(result.comprobante.retencion_isr) + '</strong></div><div class="d-flex justify-content-between"><span>IVA retenido</span><strong>-' + money(result.comprobante.retencion_iva) + '</strong></div><hr><div class="d-flex justify-content-between fs-5"><span>Total ' + escapeHtml(result.comprobante.moneda) + '</span><strong>' + money(result.comprobante.total) + '</strong></div></div></div></div>';
-        if (saveInvoiceButton && !editing) saveInvoiceButton.disabled = !result.valido;
-        if (savePrefacturaButton && !editing) savePrefacturaButton.disabled = !result.valido;
+        if (saveInvoiceButton && !editing) saveInvoiceButton.disabled = !validatedPayload || !depositoCoincide;
+        if (savePrefacturaButton && !editing) savePrefacturaButton.disabled = !validatedPayload || !depositoCoincide;
         bootstrap.Modal.getOrCreateInstance(document.getElementById('previewModal')).show();
     }
 
@@ -886,6 +967,7 @@ $pageScripts = $facturacionError === '' ? '<script>window.facturacionConfig=' . 
         const isMxn = selectedCode(currencySelect) === 'MXN';
         exchangeInput.readOnly = isMxn;
         if (isMxn) exchangeInput.value = '1';
+        calculate();
     });
     document.getElementById('addItemButton').addEventListener('click', () => {
         addItem(null, true);
@@ -941,7 +1023,7 @@ $pageScripts = $facturacionError === '' ? '<script>window.facturacionConfig=' . 
         updateSaveAvailability();
     });
     saveInvoiceButton?.addEventListener('click', async () => {
-        if (!validatedPayload || saveInvoiceButton.disabled) return;
+        if (!validatedPayload || saveInvoiceButton.disabled || !depositoCoincide) return;
         previewContent.querySelectorAll('.save-invoice-feedback').forEach(element => element.remove());
         saveInvoiceButton.disabled = true;
         savePrefacturaButton.disabled = true;
@@ -1019,7 +1101,7 @@ $pageScripts = $facturacionError === '' ? '<script>window.facturacionConfig=' . 
         }
     });
     savePrefacturaButton?.addEventListener('click', async () => {
-        if (!validatedPayload || savePrefacturaButton.disabled) return;
+        if (!validatedPayload || savePrefacturaButton.disabled || !depositoCoincide) return;
         let savedFactura = null;
         savePrefacturaButton.disabled = true;
         saveInvoiceButton.disabled = true;
@@ -1099,7 +1181,7 @@ $pageScripts = $facturacionError === '' ? '<script>window.facturacionConfig=' . 
         updateSaveAvailability();
     });
     stampPendingButton?.addEventListener('click', async () => {
-        if (!editing || stampPendingButton.disabled || editSnapshot() !== originalEditSnapshot) return;
+        if (!editing || stampPendingButton.disabled || !depositoCoincide || editSnapshot() !== originalEditSnapshot) return;
         const folio = editing.folio || ('#' + editing.id);
         const confirmation = await Swal.fire({
             icon: 'question',
@@ -1134,7 +1216,7 @@ $pageScripts = $facturacionError === '' ? '<script>window.facturacionConfig=' . 
             await Swal.fire({
                 icon: 'success',
                 title: 'Prefactura timbrada',
-                text: 'La prefactura ' + folio + ' se timbró correctamente. Folio fiscal: ' + (data.factura?.uuid || 'disponible en Facturas'),
+                text: data.mensaje + ' Folio fiscal: ' + (data.factura?.uuid || 'disponible en Facturas'),
                 confirmButtonText: 'Ver facturas',
                 confirmButtonColor: '#16a34a',
             });
@@ -1160,6 +1242,7 @@ $pageScripts = $facturacionError === '' ? '<script>window.facturacionConfig=' . 
     });
     form.addEventListener('submit', async event => {
         event.preventDefault();
+        if (validateButton.disabled || !depositoCoincide || validatingInvoice) return;
         if (editing && (savingEdit || stampingEdit || originalEditSnapshot === null || editSnapshot() === originalEditSnapshot)) return;
         messages.innerHTML = '';
         const invalidPrice = [...itemsBody.rows].map(row => row.querySelector('.item-price')).find(input =>
@@ -1171,6 +1254,7 @@ $pageScripts = $facturacionError === '' ? '<script>window.facturacionConfig=' . 
             return;
         }
         savingEdit = Boolean(editing);
+        validatingInvoice = !editing;
         if (editing) downloadEditedPrefacturaButton.disabled = true;
         validateButton.disabled = true;
         validateButton.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>' + (editing ? 'Guardando...' : 'Validando...');
@@ -1190,15 +1274,16 @@ $pageScripts = $facturacionError === '' ? '<script>window.facturacionConfig=' . 
             if (editing && data.factura?.huella) editing.huella = data.factura.huella;
             if (editing) originalEditSnapshot = editSnapshot(invoicePayload);
             if (editing) downloadEditedPrefacturaButton.disabled = false;
-            validatedPayload = !editing && data.resultado.valido ? invoicePayload : null;
+            validatedPayload = !editing && data.resultado.valido && depositoCoincide
+                && editSnapshot(invoicePayload) === editSnapshot() ? invoicePayload : null;
             showMessages(data.resultado.errores, []);
             renderPreview(data.resultado);
         } catch (error) {
             showMessages(error.details?.length ? error.details : [error.message], []);
         } finally {
             savingEdit = false;
-            if (editing) updateSaveAvailability();
-            else validateButton.disabled = false;
+            validatingInvoice = false;
+            updateSaveAvailability();
             validateButton.innerHTML = editing
                 ? '<i data-lucide="save" class="fs-17 me-1"></i>Guardar cambios'
                 : '<i data-lucide="file-check-2" class="fs-17 me-1"></i>Validar y previsualizar';
@@ -1215,9 +1300,17 @@ $pageScripts = $facturacionError === '' ? '<script>window.facturacionConfig=' . 
         editing.partidas.forEach(partida => addItem(partida));
         if (!editing.partidas.length) addItem();
         originalEditSnapshot = editSnapshot();
+        calculate();
         updateSaveAvailability();
     } else {
         if (clientIdInput.value) await loadProfiles();
+        if (config.pagoId && profiles.size === 1) {
+            const [perfilId, perfil] = profiles.entries().next().value;
+            if (perfil.completo) {
+                profileSelect.value = perfilId;
+                showProfile();
+            }
+        }
         addItem();
     }
 })();

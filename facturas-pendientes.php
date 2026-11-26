@@ -58,6 +58,7 @@ document.querySelectorAll('.js-stamp-invoice').forEach(button => {
             });
             const data = await response.json();
             if (!response.ok || !data.ok) throw new Error(data.error || 'No fue posible timbrar la factura.');
+            if (data.mensaje) window.alert(data.mensaje);
             window.location.href = 'facturas.php';
         } catch (error) {
             window.alert(error.message || 'No fue posible timbrar la factura.');

@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/FacturacionAdministrador.php';
 require_once __DIR__ . '/CfdiXmlGenerador.php';
+require_once __DIR__ . '/ComplementoPagoAdministrador.php';
+require_once __DIR__ . '/FacturaDeposito.php';
 
 final class FacturaCreacionValidacionException extends RuntimeException
 {
@@ -25,6 +27,20 @@ final class FacturaCreacionAdministrador
         $this->empresa = max(1, $empresa ?? SesionEmpresa::empresaActual());
         $this->facturacion = new FacturacionAdministrador($conexion, $this->empresa);
         $this->xmlGenerador = new CfdiXmlGenerador(dirname(__DIR__) . DIRECTORY_SEPARATOR . 'xml' . DIRECTORY_SEPARATOR . 'sinfirma');
+    }
+
+    public function validar(array $datos): array
+    {
+        $resultado = $this->facturacion->validarBorrador($datos);
+        if ($resultado['valido']) {
+            try {
+                $this->validarDeposito($datos, $resultado, false);
+            } catch (FacturaCreacionValidacionException $error) {
+                $resultado['valido'] = false;
+                array_push($resultado['errores'], ...$error->errores);
+            }
+        }
+        return $resultado;
     }
 
     /**
@@ -50,8 +66,15 @@ final class FacturaCreacionAdministrador
 
         $this->conexion->beginTransaction();
         try {
+            $pagoId = $this->validarDeposito($datos, $validacion, true);
             $facturaId = $this->insertarFactura($datos, $validacion, $receptor, $usoCfdiId, $serie, $folio, $token);
             $this->insertarConceptos($facturaId, $validacion['partidas']);
+            if ($pagoId > 0) {
+                $this->conexion->prepare('UPDATE pagos SET id_factura = :factura WHERE id = :pago')
+                    ->execute(['factura' => $facturaId, 'pago' => $pagoId]);
+                $this->conexion->prepare('UPDATE facturas SET id_pago = :pago WHERE id = :factura')
+                    ->execute(['factura' => $facturaId, 'pago' => $pagoId]);
+            }
             $xmlGenerado = $this->xmlGenerador->facturar4Plus($facturaId, [
                 'serie' => $serie,
                 'folio' => $folio,
@@ -80,6 +103,35 @@ final class FacturaCreacionAdministrador
                 'url' => (string) $xmlGenerado['url'],
             ],
         ];
+    }
+
+    /**
+     * @param array<string, mixed> $datos
+     * @param array<string, mixed> $resultado
+     */
+    private function validarDeposito(array $datos, array $resultado, bool $bloquear): int
+    {
+        $pagoId = filter_var($datos['pago_id'] ?? 0, FILTER_VALIDATE_INT, ['options' => ['min_range' => 0]]);
+        if ($pagoId === false) {
+            throw new FacturaCreacionValidacionException(['El movimiento seleccionado no es válido.']);
+        }
+        if ($pagoId === 0) return 0;
+
+        try {
+            $pago = (new ComplementoMovimientoServicio())->obtenerDisponible(
+                $this->conexion, $pagoId, $this->empresa, Autenticacion::usuarioActualId(), $bloquear, true
+            );
+        } catch (ComplementoPagoValidacionException $error) {
+            throw new FacturaCreacionValidacionException([$error->getMessage()]);
+        }
+        if ((int) $pago['cliente_id'] !== (int) $resultado['receptor']['cliente_id']) {
+            throw new FacturaCreacionValidacionException(['El movimiento no pertenece al receptor de la factura.']);
+        }
+        $deposito = FacturaDeposito::buscar($this->conexion, $pagoId, $this->empresa);
+        $error = $deposito === null ? 'No fue posible consultar el depósito.'
+            : FacturaDeposito::error($deposito, (float) $resultado['comprobante']['total'], $resultado['comprobante']['moneda']);
+        if ($error !== null) throw new FacturaCreacionValidacionException([$error]);
+        return $pagoId;
     }
 
     /**

@@ -47,4 +47,15 @@ foreach (range(2, 10) as $id) {
         // El movimiento debe rechazarse antes de crear un complemento.
     }
 }
+$db->exec("INSERT INTO pagos VALUES (12,'10','7',1,100,'Deposito','asignado','Santander',NULL,NULL,'2026-11-24')");
+$aceptadoParaFactura = $servicio->obtenerDisponible($db, 12, 7, 11, paraFactura: true);
+if ((int) $aceptadoParaFactura['id'] !== 12) {
+    throw new RuntimeException('El movimiento disponible no se pudo utilizar para facturación.');
+}
+try {
+    $servicio->obtenerDisponible($db, 1, 7, 11, paraFactura: true);
+    throw new RuntimeException('La referencia histórica 2 solo se permite en complementos.');
+} catch (ComplementoPagoValidacionException) {
+    // El modo factura requiere que el movimiento no tenga referencia previa.
+}
 echo "ComplementoMovimientoIntegracionTest OK\n";

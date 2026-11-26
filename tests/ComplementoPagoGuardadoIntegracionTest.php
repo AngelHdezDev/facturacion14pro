@@ -115,4 +115,41 @@ try {
 if ((int) $db->query('SELECT COUNT(*) FROM facturas_complementos')->fetchColumn() !== $antes) {
     throw new RuntimeException('El encabezado no se revirtió después del fallo de relación.');
 }
+
+$db->exec('CREATE TEMPORARY TABLE empresas (id INT PRIMARY KEY, razon VARCHAR(100)) ENGINE=InnoDB');
+$db->exec("INSERT INTO empresas VALUES (7,'Empresa activa'),(8,'Empresa del movimiento')");
+$db->exec("INSERT INTO captura VALUES (2,'8')");
+$db->exec('INSERT INTO usuarios VALUES (12,13),(22,20)');
+$db->exec("INSERT INTO pagos VALUES
+    (2,'10','7',2,30,'Deposito','asignado','Santander',2,NULL,'2026-01-01'),
+    (3,'13','8',2,30,'Deposito','asignado','Santander',2,NULL,'2026-01-01')");
+$uuidAjeno = '77777777-7777-7777-7777-777777777777';
+$insertar->execute([7,20,8,2,$uuidAjeno,null,0,null,'2',40,40,34.48,40,'','No','B',7,'2026-01-01',null]);
+$desdeOtraEmpresa = new ComplementoPagoAdministrador($db, 2);
+if ($desdeOtraEmpresa->empresaId() !== 8 || SesionEmpresa::empresaActual() !== 7) {
+    throw new RuntimeException('El contexto debe usar la empresa de la captura sin cambiar la sesión.');
+}
+$rechazar(static fn() => $desdeOtraEmpresa->facturaPorUuid(10, 1, $uuidAjeno));
+$tokenAjeno = ComplementoUuidAutorizacion::emitir($uuidAjeno, 8, 11);
+$rechazar(static fn() => $desdeOtraEmpresa->guardarPendiente($datos([$partida(7, '30.00', $tokenAjeno)], 2)));
+$rechazar(static fn() => $desdeOtraEmpresa->guardarPendiente($datos([$partida(4, '29.99')], 2)));
+
+$solicitud = $datos([$partida(4, '30.00')], 2);
+$guardado = $desdeOtraEmpresa->guardarPendiente($solicitud);
+$reintento = (new ComplementoPagoAdministrador($db, 2))->guardarPendiente($solicitud);
+if ($guardado['id'] !== $reintento['id'] || (int) $db->query('SELECT id_factura_res FROM pagos WHERE id = 2')->fetchColumn() !== $guardado['id']
+    || ComplementoMovimientoAcceso::empresaDocumento($db, $guardado['id'], 2, 11, 7) !== 8) {
+    throw new RuntimeException('No se conservó el vínculo entre el complemento y su movimiento.');
+}
+foreach ([
+    static fn() => ComplementoMovimientoAcceso::emisor($db, 3, 12),
+    static fn() => ComplementoMovimientoAcceso::emisor($db, 2, 22),
+    static fn() => ComplementoMovimientoAcceso::empresaDocumento($db, $guardado['id'], 1, 11, 7),
+] as $operacionNoAutorizada) {
+    try {
+        $operacionNoAutorizada();
+        throw new RuntimeException('Se aceptó un movimiento o complemento fuera del alcance permitido.');
+    } catch (ComplementoMovimientoAccesoException) {
+    }
+}
 echo "ComplementoPagoGuardadoIntegracionTest OK\n";

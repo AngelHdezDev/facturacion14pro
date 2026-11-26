@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/api/Autenticacion.php';
 require_once __DIR__ . '/api/ClientesClaveCortaAdministrador.php';
+require_once __DIR__ . '/api/RazonSocialVisible.php';
 
 Autenticacion::exigirPagina();
 if (!Autenticacion::puedeAdministrarClientes()) {
@@ -75,7 +76,7 @@ require __DIR__ . '/templates/page-start.php';
 
 <?php if ($perfil): ?>
 <div class="card">
-    <div class="card-header"><h5 class="mb-0"><?= $esc($perfil['razon_social']) ?></h5></div>
+    <div class="card-header"><h5 class="mb-0"><?= $esc(RazonSocialVisible::formatear((string) $perfil['razon_social'])) ?></h5></div>
     <div class="card-body">
         <p class="text-muted mb-4">Perfil #<?= (int) $perfil['id'] ?> · Cliente #<?= (int) $perfil['id_cliente'] ?><?= $perfil['nombre_cliente'] ? ' · ' . $esc($perfil['nombre_cliente']) : '' ?></p>
         <form method="post" action="administrar-clientes.php?id=<?= (int) $perfil['id'] ?>" autocomplete="off">
@@ -116,7 +117,7 @@ require __DIR__ . '/templates/page-start.php';
             <?php foreach ($listado['filas'] as $fila): ?>
                 <tr>
                     <td><a href="administrar-clientes.php?id=<?= (int) $fila['id'] ?>"><?= $esc($fila['clave_corta']) ?></a></td>
-                    <td><a href="administrar-clientes.php?id=<?= (int) $fila['id'] ?>"><?= $esc($fila['razon_social']) ?></a></td>
+                    <td><a href="administrar-clientes.php?id=<?= (int) $fila['id'] ?>"><?= $esc(RazonSocialVisible::formatear((string) $fila['razon_social'])) ?></a></td>
                     <td><?= $esc($fila['rfc']) ?></td>
                     <td><?= $esc($fila['nombre_cliente'] ?: '#' . $fila['id_cliente']) ?></td>
                 </tr>

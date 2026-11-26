@@ -6,6 +6,7 @@ require_once __DIR__ . '/FacturaAdministrador.php';
 require_once __DIR__ . '/FacturaCreacionAdministrador.php';
 require_once __DIR__ . '/FacturaPendienteAdministrador.php';
 require_once __DIR__ . '/CfdiTimbradoServicio.php';
+require_once __DIR__ . '/CorreoComprobanteServicio.php';
 require_once __DIR__ . '/FacturaDocumentoLocalizador.php';
 require_once __DIR__ . '/Autenticacion.php';
 Autenticacion::exigirApi();
@@ -152,7 +153,10 @@ try {
                 ))->timbrar($facturaId, SesionEmpresa::empresaActual(), $usuarioId);
                 echo json_encode([
                     'ok' => true,
-                    'mensaje' => 'La factura fue timbrada correctamente.',
+                    'mensaje' => trim('La factura fue timbrada correctamente. ' .
+                        (new CorreoComprobanteServicio($conexion, dirname(__DIR__)))->enviarAlTimbrar(
+                            'factura', $facturaId, SesionEmpresa::empresaActual(), $usuarioId, $timbrado['ambiente']
+                        )),
                     'factura' => [
                         'id' => $facturaId,
                         'uuid' => $timbrado['uuid'],
@@ -227,7 +231,10 @@ try {
         $_SESSION['facturacion_csrf'] = bin2hex(random_bytes(32));
         echo json_encode([
             'ok' => true,
-            'mensaje' => 'La factura fue guardada y timbrada correctamente.',
+            'mensaje' => trim('La factura fue guardada y timbrada correctamente. ' .
+                (new CorreoComprobanteServicio($conexion, dirname(__DIR__)))->enviarAlTimbrar(
+                    'factura', (int) $factura['id'], SesionEmpresa::empresaActual(), $usuarioId, $timbrado['ambiente']
+                )),
             'factura' => $factura,
         ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
         exit;

@@ -6,6 +6,7 @@ require_once __DIR__ . '/FacturacionAdministrador.php';
 require_once __DIR__ . '/DocumentosVivosServicio.php';
 require_once __DIR__ . '/ComplementoTratamientoFiscal.php';
 require_once __DIR__ . '/ComplementoMovimientoServicio.php';
+require_once __DIR__ . '/ComplementoMovimientoAcceso.php';
 require_once __DIR__ . '/ComplementoUuidAutorizacion.php';
 
 final class ComplementoPagoValidacionException extends RuntimeException
@@ -24,11 +25,23 @@ final class ComplementoPagoAdministrador
 {
     private int $empresa;
     private int $usuario;
+    private ?array $emisorMovimiento = null;
+    private bool $empresaDeOtraSesion = false;
 
-    public function __construct(private PDO $conexion)
+    public function __construct(private PDO $conexion, private int $pagoContexto = 0)
     {
         $this->empresa = SesionEmpresa::empresaActual();
         $this->usuario = Autenticacion::usuarioActualId();
+        if ($pagoContexto > 0) {
+            $this->emisorMovimiento = ComplementoMovimientoAcceso::emisor($conexion, $pagoContexto, $this->usuario);
+            $this->empresaDeOtraSesion = $this->emisorMovimiento['id'] !== $this->empresa;
+            $this->empresa = $this->emisorMovimiento['id'];
+        }
+    }
+
+    public function empresaId(): int
+    {
+        return $this->empresa;
     }
 
     /** @return array<string,mixed> */
@@ -38,12 +51,14 @@ final class ComplementoPagoAdministrador
         return [
             'clientes' => $facturacion->listarClientes(),
             'formas_pago' => $facturacion->obtenerCatalogos()['formas_pago'],
+            'empresa_nombre' => $this->emisorMovimiento['nombre'] ?? '',
         ];
     }
 
     /** @return array<string,mixed> */
     public function movimientoDisponible(int $pagoId): array
     {
+        $this->exigirMovimientoDelContexto($pagoId);
         return (new ComplementoMovimientoServicio())->obtenerDisponible(
             $this->conexion, $pagoId, $this->empresa, $this->usuario
         );
@@ -151,6 +166,7 @@ final class ComplementoPagoAdministrador
         $this->exigirPerfil($clienteId, $perfilId);
         $uuid = strtoupper(trim($uuid));
         if (!$this->uuidValido($uuid)) throw new ComplementoPagoValidacionException('El UUID no tiene un formato válido.');
+        $limiteCartera = $this->empresaDeOtraSesion ? ' AND f.nombre = :cliente' : '';
         $consulta = $this->conexion->prepare(
             "SELECT f.id, f.uuid, f.serie, f.folio, f.fecha, f.fecha_timbrado,
                     f.total_iva, f.xml_total, f.xml_subtotal, f.total_factura,
@@ -159,13 +175,15 @@ final class ComplementoPagoAdministrador
                     COALESCE(MAX(rc.num_pago), 0) AS ultimo_pago
              FROM facturas f
              LEFT JOIN facturar_rel_complementos rc ON rc.id_factura = f.id
-             WHERE f.razon = :empresa AND UPPER(TRIM(f.uuid)) = :uuid
+             WHERE f.razon = :empresa AND UPPER(TRIM(f.uuid)) = :uuid{$limiteCartera}
                AND f.metodo_pago = 2 AND COALESCE(f.status, '') <> 'Cancelado'
                AND COALESCE(f.cancelado, 0) = 0 AND f.desactivado IS NULL
              GROUP BY f.id
              HAVING f.total_iva - COALESCE(SUM(rc.monto), 0) > 0.005 LIMIT 2"
         );
-        $consulta->execute([':empresa' => $this->empresa, ':uuid' => $uuid]);
+        $parametros = [':empresa' => $this->empresa, ':uuid' => $uuid];
+        if ($this->empresaDeOtraSesion) $parametros[':cliente'] = $clienteId;
+        $consulta->execute($parametros);
         $filas = $consulta->fetchAll(PDO::FETCH_ASSOC);
         if (count($filas) !== 1) {
             throw new ComplementoPagoValidacionException('El UUID no identifica una factura PPD con saldo de esta empresa.');
@@ -197,6 +215,7 @@ final class ComplementoPagoAdministrador
         if (array_key_exists('pago_id', $datos) && $datos['pago_id'] !== null && $pagoId <= 0) {
             throw new ComplementoPagoValidacionException('El ID del movimiento no es válido.');
         }
+        $this->exigirMovimientoDelContexto($pagoId);
         $token = (string) ($datos['solicitud_id'] ?? '');
         $partidas = $datos['facturas'] ?? null;
         if ($clienteId <= 0 || $perfilId <= 0 || $formaId <= 0
@@ -252,7 +271,7 @@ final class ComplementoPagoAdministrador
             }
             try {
             $etapa = 'comprobar si el complemento ya fue guardado';
-            $existente = $this->buscarPorToken($token, $clienteId);
+            $existente = $this->buscarPorToken($token, $clienteId, $pagoId);
             if ($existente !== null) return $existente;
             $etapa = 'iniciar la transacción';
             $this->conexion->beginTransaction();
@@ -398,15 +417,22 @@ final class ComplementoPagoAdministrador
     }
 
     /** @return array{id:int,folio:string,total:float}|null */
-    private function buscarPorToken(string $token, int $clienteId): ?array
+    private function buscarPorToken(string $token, int $clienteId, int $pagoId): ?array
     {
         $consulta = $this->conexion->prepare(
             'SELECT id, total_factura FROM facturas_complementos
-             WHERE token = :token AND razon = :empresa AND nombre = :cliente LIMIT 1'
+             WHERE token = :token AND razon = :empresa AND nombre = :cliente AND COALESCE(id_pago, 0) = :pago LIMIT 1'
         );
-        $consulta->execute([':token' => $token, ':empresa' => $this->empresa, ':cliente' => $clienteId]);
+        $consulta->execute([':token' => $token, ':empresa' => $this->empresa, ':cliente' => $clienteId, ':pago' => $pagoId]);
         $fila = $consulta->fetch(PDO::FETCH_ASSOC);
         return $fila ? ['id' => (int) $fila['id'], 'folio' => 'P-' . (int) $fila['id'], 'total' => (float) $fila['total_factura']] : null;
+    }
+
+    private function exigirMovimientoDelContexto(int $pagoId): void
+    {
+        if ($this->pagoContexto > 0 && $pagoId !== $this->pagoContexto) {
+            throw new ComplementoPagoValidacionException('La solicitud no corresponde al movimiento seleccionado.');
+        }
     }
 
     private function exigirPerfil(int $clienteId, int $perfilId): void
@@ -453,6 +479,9 @@ final class ComplementoPagoAdministrador
         }
         $mismoPerfil = (int) $fila['nombre'] === $clienteId
             && trim((string) $fila['id_clave_corta']) === (string) $perfilId;
+        if ($this->empresaDeOtraSesion && (int) $fila['nombre'] !== $clienteId) {
+            throw new ComplementoPagoValidacionException('La factura no corresponde a la cartera del movimiento.');
+        }
         if (!$mismoPerfil && !ComplementoUuidAutorizacion::verificar(
             $autorizacionUuid, (string) $fila['uuid'], $this->empresa, $this->usuario
         )) {

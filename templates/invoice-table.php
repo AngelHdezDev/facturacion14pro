@@ -5,6 +5,8 @@ $invoiceShowTypeSelector = $invoiceShowTypeSelector ?? false;
 $invoicePagination = $invoicePagination ?? ['total' => count($invoiceRows), 'pagina' => 1, 'paginas' => 1, 'por_pagina' => 10];
 $invoiceSearch = (string) ($_GET['buscar'] ?? '');
 $invoiceDate = (string) ($_GET['fecha'] ?? '');
+$invoiceFrom = FacturaAdministrador::fechaValida($_GET['desde'] ?? '');
+$invoiceTo = FacturaAdministrador::fechaValida($_GET['hasta'] ?? '');
 $buildPageUrl = static function (int $page): string {
     $parameters = $_GET;
     $parameters['pagina'] = $page;
@@ -18,13 +20,14 @@ $buildPrefacturaEditUrl = static function (int $invoiceId) use ($invoiceSearch, 
     return 'facturar.php?' . http_build_query($parameters);
 };
 ?>
+<script src="assets/js/acciones-comprobante.js" defer></script>
 <div class="card">
     <div class="card-body border-bottom">
         <form method="get" class="row g-2 align-items-center">
             <div class="<?= $invoiceShowTypeSelector ? 'col-lg-4' : 'col-lg-6' ?>">
                 <div class="search-bar">
                     <span><i data-lucide="search"></i></span>
-                    <input name="buscar" value="<?= htmlspecialchars($invoiceSearch) ?>" type="search" class="form-control" placeholder="Buscar folio, cliente o RFC...">
+                    <input name="buscar" value="<?= htmlspecialchars($invoiceSearch) ?>" type="search" class="form-control" placeholder="Buscar folio, UUID, cliente, RFC o monto">
                 </div>
             </div>
             <!-- Input de fecha adaptado con formato visual amigable -->
@@ -41,9 +44,18 @@ $buildPrefacturaEditUrl = static function (int $invoiceId) use ($invoiceSearch, 
             <?php endif; ?>
             <div class="col-sm-7 col-lg-3 text-sm-end">
                 <button class="btn btn-primary" type="submit"><i data-lucide="search" class="fs-16 me-1"></i>Buscar</button>
-                <?php if ($invoiceSearch !== '' || $invoiceDate !== ''): ?>
+                <button class="btn btn-soft-success" type="submit" formaction="api/exportar-comprobantes.php" name="documento" value="<?= $invoiceType === 'stamped' ? 'facturas' : 'prefacturas' ?>">Excel</button>
+                <?php if ($invoiceSearch !== '' || $invoiceDate !== '' || $invoiceFrom !== '' || $invoiceTo !== ''): ?>
                     <a href="<?= $invoiceShowTypeSelector && $invoiceType === 'prefactura' ? '?tipo=prefacturas' : '?' ?>" class="btn btn-soft-secondary ms-1">Limpiar</a>
                 <?php endif; ?>
+            </div>
+            <div class="col-sm-6 col-lg-3">
+                <label class="form-label" for="facturas-desde">Desde</label>
+                <input class="form-control" id="facturas-desde" name="desde" type="date" value="<?= htmlspecialchars($invoiceFrom) ?>">
+            </div>
+            <div class="col-sm-6 col-lg-3">
+                <label class="form-label" for="facturas-hasta">Hasta</label>
+                <input class="form-control" id="facturas-hasta" name="hasta" type="date" value="<?= htmlspecialchars($invoiceTo) ?>">
             </div>
         </form>
     </div>
@@ -79,6 +91,11 @@ $buildPrefacturaEditUrl = static function (int $invoiceId) use ($invoiceSearch, 
                     <td><span class="badge badge-soft-<?= htmlspecialchars($row['color']) ?><?= $invoiceType === 'stamped' ? ' js-invoice-status' : '' ?>"<?= $invoiceType === 'stamped' ? ' data-invoice-id="' . (int) $row['id'] . '"' : '' ?>><?= htmlspecialchars($row['status']) ?></span></td>
                     <td class="text-end pe-3">
                         <?php if ($invoiceType === 'stamped'): ?>
+                            <?php $tipoComprobante = 'factura'; $idComprobante = $row['id']; $accionComprobante = 'enviar';
+                            require __DIR__ . '/accion-comprobante.php'; ?>
+                            <?php if (!empty($row['es_ppd'])): ?>
+                                <a class="btn btn-sm btn-soft-primary" href="factura-complementos.php?id=<?= (int) $row['id'] ?>" title="Complementos asociados" aria-label="Ver complementos asociados"><i data-lucide="receipt-text" class="fs-16"></i></a>
+                            <?php endif; ?>
                             <button class="btn btn-sm btn-soft-secondary js-view-invoice" type="button" data-pdf-url="api/factura-pdf.php?id=<?= (int) $row['id'] ?>&amp;vista=1" data-invoice-folio="<?= htmlspecialchars($row['folio']) ?>" title="Ver PDF" aria-label="Ver PDF de <?= htmlspecialchars($row['folio']) ?>"><i data-lucide="eye" class="fs-16"></i></button>
                             <a class="btn btn-sm btn-soft-primary" href="api/factura-documentos.php?id=<?= (int) $row['id'] ?>" title="Descargar documentos (XML y PDF)" aria-label="Descargar XML y PDF de <?= htmlspecialchars($row['folio']) ?>"><i data-lucide="folder-down" class="fs-16"></i></a>
                         <?php elseif ($invoiceType === 'prefactura'): ?>

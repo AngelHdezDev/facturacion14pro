@@ -4,15 +4,19 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/api/Autenticacion.php';
 require_once __DIR__ . '/api/ComplementoPagoConsulta.php';
+require_once __DIR__ . '/api/ComplementoTratamientoFiscal.php';
+require_once __DIR__ . '/api/RazonSocialVisible.php';
+require_once __DIR__ . '/api/ComplementoMovimientoAcceso.php';
 
 Autenticacion::exigirPagina();
 $empresa = SesionEmpresa::empresaActual();
+$empresaActiva = $empresa;
 SesionEmpresa::iniciar();
 $_SESSION['complemento_timbrado_csrf'] ??= bin2hex(random_bytes(32));
-$consultaComplementos = new ComplementoPagoConsulta(Conexion::obtener(), $empresa);
 $esc = static fn(mixed $valor): string => htmlspecialchars(is_scalar($valor) ? (string) $valor : '', ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
 $clienteLegible = static function (mixed $valor): string {
     $texto = is_string($valor) ? $valor : '';
+    $texto = RazonSocialVisible::formatear($texto);
     if (!str_contains($texto, 'Ã')) return $texto;
 
     // Algunos nombres llegan con UTF-8 mal interpretado (p. ej. COMPAÃ‘IA).
@@ -33,12 +37,18 @@ $desde = $fechaValida($_GET['desde'] ?? null);
 $hasta = $fechaValida($_GET['hasta'] ?? null);
 $pagina = max(1, filter_input(INPUT_GET, 'pagina', FILTER_VALIDATE_INT) ?: 1);
 $id = filter_input(INPUT_GET, 'id', FILTER_VALIDATE_INT) ?: 0;
+$pagoId = $id > 0 ? (filter_input(INPUT_GET, 'pago_id', FILTER_VALIDATE_INT) ?: 0) : 0;
+$sufijoMovimiento = $pagoId > 0 ? '&amp;pago_id=' . $pagoId : '';
 $error = '';
 $detalle = null;
 $relaciones = [];
 $listado = ['filas' => [], 'total' => 0, 'pagina' => 1, 'paginas' => 1, 'por_pagina' => 25];
 
 try {
+    $conexion = Conexion::obtener();
+    $empresa = ComplementoMovimientoAcceso::empresaDocumento($conexion, $id, $pagoId,
+        Autenticacion::usuarioActualId(), $empresaActiva);
+    $consultaComplementos = new ComplementoPagoConsulta($conexion, $empresa);
     if ($id > 0) {
         $detalle = $consultaComplementos->obtener($id);
         if ($detalle === null) {
@@ -50,6 +60,9 @@ try {
     } else {
         $listado = $consultaComplementos->listar($buscar, $desde, $hasta, $pagina);
     }
+} catch (ComplementoMovimientoAccesoException $excepcion) {
+    http_response_code(404);
+    $error = $excepcion->getMessage();
 } catch (Throwable $excepcion) {
     error_log('Error al consultar complementos de pago: ' . $excepcion->getMessage());
     $error = 'No fue posible consultar los complementos de pago.';
@@ -67,24 +80,39 @@ $folio = static function (mixed $serie, mixed $numero): string {
     return ($serie === '' && $numero === '') ? '—' : ($serie !== '' ? $serie . '-' : '') . $numero;
 };
 $regresar = 'complementos-pago.php?' . http_build_query(['buscar' => $buscar, 'desde' => $desde, 'hasta' => $hasta, 'pagina' => $pagina]);
+if ($pagoId > 0) $regresar = 'movimientos-facturables.php';
 $pageTitle = $detalle ? 'Detalle del complemento' : 'Complementos de pago';
 $pageEyebrow = 'Facturas / Complementos de pago';
 $pageAction = $detalle
     ? '<a href="' . $esc($regresar) . '" class="btn btn-soft-secondary">Volver al listado</a>'
-    : '<a href="nuevo-complemento-pago.php" class="btn btn-primary"><i data-lucide="plus" class="fs-18 me-1"></i>Nuevo complemento</a>';
+    : '<div class="d-flex gap-2 flex-wrap"><a href="movimientos-facturables.php" class="btn btn-soft-secondary">Desde movimiento</a>'
+        . '<a href="nuevo-complemento-pago.php" class="btn btn-primary"><i data-lucide="plus" class="fs-18 me-1"></i>Nuevo complemento</a></div>';
 require __DIR__ . '/templates/page-start.php';
 ?>
 
 <?php if ($error !== ''): ?><div class="alert alert-danger" role="alert"><?= $esc($error) ?></div><?php endif; ?>
+<script src="assets/js/acciones-comprobante.js" defer></script>
 
 <?php if ($detalle): ?>
 <div class="card">
     <div class="card-header d-flex flex-wrap justify-content-between gap-2">
         <div><h5 class="mb-1">Complemento <?= $esc($folio($detalle['serie_complemento'], $detalle['folio_complemento'])) ?></h5><span class="text-muted">Complemento #<?= (int) $detalle['id'] ?></span></div>
         <?php if (!empty($detalle['uuid'])): ?><div class="d-flex gap-2 align-self-start">
-            <button class="btn btn-sm btn-soft-secondary js-view-complement" type="button" data-pdf-url="api/complemento-pdf.php?id=<?= (int) $detalle['id'] ?>&amp;vista=1" data-folio="<?= $esc($folio($detalle['serie_complemento'], $detalle['folio_complemento'])) ?>" title="Ver PDF" aria-label="Ver PDF del complemento"><i data-lucide="eye" class="fs-16"></i></button>
-            <a class="btn btn-sm btn-soft-primary" href="api/complemento-documentos.php?id=<?= (int) $detalle['id'] ?>" title="Descargar XML y PDF" aria-label="Descargar XML y PDF del complemento"><i data-lucide="folder-down" class="fs-16"></i></a>
-        </div><?php elseif ((string) $detalle['status'] === 'Pendiente'): ?><button class="btn btn-sm btn-outline-success js-timbrar-complemento" type="button" data-id="<?= (int) $detalle['id'] ?>" data-folio="<?= $esc($folio($detalle['serie_complemento'], $detalle['folio_complemento'])) ?>"><i data-lucide="badge-check" class="fs-16 me-1"></i>Timbrar</button><?php else: ?><span class="badge bg-warning-subtle text-warning">Sin timbrar</span><?php endif; ?>
+            <?php if ($empresa === $empresaActiva): $tipoComprobante = 'complemento'; $idComprobante = $detalle['id']; $accionComprobante = 'enviar';
+                require __DIR__ . '/templates/accion-comprobante.php';
+            endif; ?>
+            <button class="btn btn-sm btn-soft-secondary js-view-complement" type="button" data-pdf-url="api/complemento-pdf.php?id=<?= (int) $detalle['id'] ?><?= $sufijoMovimiento ?>&amp;vista=1" data-folio="<?= $esc($folio($detalle['serie_complemento'], $detalle['folio_complemento'])) ?>" title="Ver PDF" aria-label="Ver PDF del complemento"><i data-lucide="eye" class="fs-16"></i></button>
+            <a class="btn btn-sm btn-soft-primary" href="api/complemento-documentos.php?id=<?= (int) $detalle['id'] ?><?= $sufijoMovimiento ?>" title="Descargar XML y PDF" aria-label="Descargar XML y PDF del complemento"><i data-lucide="folder-down" class="fs-16"></i></a>
+            <a class="btn btn-sm btn-soft-secondary" href="api/complemento-xml.php?id=<?= (int) $detalle['id'] ?><?= $sufijoMovimiento ?>">XML</a>
+        </div><?php elseif ((string) $detalle['status'] === 'Pendiente'): ?>
+            <div class="d-flex gap-2 align-self-start">
+                <a class="btn btn-sm btn-soft-secondary" href="api/complemento-xml.php?id=<?= (int) $detalle['id'] ?><?= $sufijoMovimiento ?>&amp;pendiente=1">XML sin timbrar</a>
+                <button class="btn btn-sm btn-outline-success js-timbrar-complemento" type="button" data-id="<?= (int) $detalle['id'] ?>" data-folio="<?= $esc($folio($detalle['serie_complemento'], $detalle['folio_complemento'])) ?>"><i data-lucide="badge-check" class="fs-16 me-1"></i>Timbrar</button>
+                <?php if ($empresa === $empresaActiva): $tipoComprobante = 'complemento'; $idComprobante = $detalle['id']; $accionComprobante = 'eliminar';
+                    require __DIR__ . '/templates/accion-comprobante.php';
+                endif; ?>
+            </div>
+        <?php else: ?><span class="badge bg-warning-subtle text-warning">Sin timbrar</span><?php endif; ?>
     </div>
     <div class="card-body">
         <div class="row g-4">
@@ -92,6 +120,7 @@ require __DIR__ . '/templates/page-start.php';
                 <dl class="row mb-0"><dt class="col-sm-5">Cliente</dt><dd class="col-sm-7"><?= $esc($clienteLegible($detalle['cliente'])) ?></dd>
                 <dt class="col-sm-5">Folio</dt><dd class="col-sm-7"><?= $esc($folio($detalle['serie_complemento'], $detalle['folio_complemento'])) ?></dd>
                 <dt class="col-sm-5">UUID</dt><dd class="col-sm-7 text-break"><?= $esc(trim((string) ($detalle['uuid'] ?? '')) ?: 'Sin timbrar') ?></dd>
+                <dt class="col-sm-5">Tratamiento fiscal</dt><dd class="col-sm-7"><?= $esc(ComplementoTratamientoFiscal::nombre((string) $detalle['cadena'])) ?></dd>
                 <dt class="col-sm-5">Estado registrado</dt><dd class="col-sm-7"><?= $esc($detalle['status'] ?: 'Sin estado') ?></dd>
                 <dt class="col-sm-5">Fecha del comprobante</dt><dd class="col-sm-7"><?= $esc($formatoFecha($detalle['fecha_complemento'])) ?></dd>
                 <dt class="col-sm-5">Fecha de timbrado</dt><dd class="col-sm-7"><?= $esc($formatoFecha($detalle['fecha_timbrado'])) ?></dd>
@@ -131,10 +160,10 @@ require __DIR__ . '/templates/page-start.php';
 <div class="card">
     <div class="card-body border-bottom">
         <form class="row g-2 align-items-end" method="get" action="complementos-pago.php">
-            <div class="col-lg-5"><label class="form-label" for="buscar">Buscar complemento, factura, UUID o cliente</label><input class="form-control" id="buscar" type="search" name="buscar" maxlength="100" value="<?= $esc($buscar) ?>" placeholder="Folio, UUID o cliente"></div>
+            <div class="col-lg-5"><label class="form-label" for="buscar">Buscar complemento de pago</label><input class="form-control" id="buscar" type="search" name="buscar" maxlength="100" value="<?= $esc($buscar) ?>" placeholder="Folio, UUID, cliente, RFC o monto"></div>
             <div class="col-sm-4 col-lg-2"><label class="form-label" for="desde">Pago desde</label><input class="form-control" id="desde" type="date" name="desde" value="<?= $esc($desde) ?>"></div>
             <div class="col-sm-4 col-lg-2"><label class="form-label" for="hasta">Pago hasta</label><input class="form-control" id="hasta" type="date" name="hasta" value="<?= $esc($hasta) ?>"></div>
-            <div class="col-sm-4 col-lg-3 d-flex gap-2"><button class="btn btn-primary" type="submit">Buscar</button><a class="btn btn-soft-secondary" href="complementos-pago.php">Limpiar</a></div>
+            <div class="col-sm-4 col-lg-3 d-flex flex-wrap gap-2"><button class="btn btn-primary" type="submit">Buscar</button><a class="btn btn-soft-secondary" href="complementos-pago.php">Limpiar</a><button class="btn btn-soft-success" type="submit" formaction="api/exportar-comprobantes.php" name="documento" value="complementos">Excel</button></div>
         </form>
     </div>
     <div class="table-responsive">
@@ -150,6 +179,12 @@ require __DIR__ . '/templates/page-start.php';
                 <td class="fw-semibold text-nowrap"><?= $esc($moneda($fila['total_factura'])) ?></td>
                 <td><?= $esc($fila['status'] ?: 'Sin estado') ?></td>
                 <td class="text-end pe-3 text-nowrap">
+                    <?php if (!empty($fila['uuid']) || $fila['status'] === 'Pendiente'):
+                        $tipoComprobante = 'complemento';
+                        $idComprobante = $fila['id'];
+                        $accionComprobante = !empty($fila['uuid']) ? 'enviar' : 'eliminar';
+                        require __DIR__ . '/templates/accion-comprobante.php';
+                    endif; ?>
                     <?php if (!empty($fila['uuid'])): ?>
                     <button class="btn btn-sm btn-soft-secondary js-view-complement" type="button" data-pdf-url="api/complemento-pdf.php?id=<?= (int) $fila['id'] ?>&amp;vista=1" data-folio="<?= $esc($folio($fila['serie_complemento'], $fila['folio_complemento'])) ?>" title="Ver PDF" aria-label="Ver PDF del complemento <?= $esc($folio($fila['serie_complemento'], $fila['folio_complemento'])) ?>"><i data-lucide="eye" class="fs-16"></i></button>
                     <a class="btn btn-sm btn-soft-primary" href="api/complemento-documentos.php?id=<?= (int) $fila['id'] ?>" title="Descargar XML y PDF" aria-label="Descargar XML y PDF del complemento <?= $esc($folio($fila['serie_complemento'], $fila['folio_complemento'])) ?>"><i data-lucide="folder-down" class="fs-16"></i></a>
@@ -184,7 +219,7 @@ require __DIR__ . '/templates/page-start.php';
     </div>
 </div>
 <?php
-$configuracionTimbrado = json_encode(['csrf' => $_SESSION['complemento_timbrado_csrf']], JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_THROW_ON_ERROR);
+$configuracionTimbrado = json_encode(['csrf' => $_SESSION['complemento_timbrado_csrf'], 'pagoId' => $pagoId], JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_THROW_ON_ERROR);
 $pageScripts = '<script>window.complementoTimbradoConfig=' . $configuracionTimbrado . ';</script>' . <<<'HTML'
 <script>
 (() => {
@@ -202,7 +237,8 @@ $pageScripts = '<script>window.complementoTimbradoConfig=' . $configuracionTimbr
                 const respuesta = await fetch('api/complementos-pago-timbrar.php', {
                     method: 'POST', credentials: 'same-origin',
                     headers: {'Content-Type': 'application/json', 'Accept': 'application/json'},
-                    body: JSON.stringify({id: Number(button.dataset.id), csrf: window.complementoTimbradoConfig.csrf}),
+                    body: JSON.stringify({id: Number(button.dataset.id), pago_id: window.complementoTimbradoConfig.pagoId || null,
+                        csrf: window.complementoTimbradoConfig.csrf}),
                 });
                 const contenido = await respuesta.text();
                 let datos;
@@ -210,9 +246,9 @@ $pageScripts = '<script>window.complementoTimbradoConfig=' . $configuracionTimbr
                     throw new Error('El servidor respondió HTTP ' + respuesta.status + ' sin JSON válido. Revisa el registro PHP.');
                 }
                 if (!respuesta.ok || !datos.ok) throw new Error(datos.error || 'El timbrado no se completó.');
-                if (window.Swal) await Swal.fire({icon: 'success', title: 'Complemento timbrado',
-                    text: 'UUID: ' + datos.uuid});
-                else alert('Complemento timbrado. UUID: ' + datos.uuid);
+                const confirmacion = 'UUID: ' + datos.uuid + (datos.mensaje ? ' · ' + datos.mensaje : '');
+                if (window.Swal) await Swal.fire({icon: 'success', title: 'Complemento timbrado', text: confirmacion});
+                else alert('Complemento timbrado. ' + confirmacion);
                 location.reload();
             } catch (error) {
                 const mensaje = error instanceof Error ? error.message : 'No se pudo timbrar el complemento.';

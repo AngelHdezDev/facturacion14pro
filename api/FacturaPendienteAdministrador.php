@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/FacturacionAdministrador.php';
 require_once __DIR__ . '/CfdiXmlGenerador.php';
+require_once __DIR__ . '/FacturaDeposito.php';
 
 final class FacturaPendienteValidacionException extends RuntimeException
 {
@@ -32,7 +33,7 @@ final class FacturaPendienteAdministrador
     {
         $consulta = $this->conexion->prepare(
             "SELECT
-                f.id, f.fecha, f.nombre AS cliente_original, f.id_clave_corta,
+                f.id, f.fecha, f.nombre AS cliente_original, f.id_clave_corta, f.id_pago,
                 f.metodo_pago, f.moneda, f.forma_pago, f.uso_cfdi,
                 f.status_pago, f.status, f.status_error, f.folio, f.serie,
                 COALESCE(f.retencion_isr_tasa, 0) AS retencion_isr_tasa,
@@ -135,6 +136,7 @@ final class FacturaPendienteAdministrador
             'status_pago' => (string) $factura['status_pago'],
             'status' => (string) $factura['status'],
             'status_error' => (string) $factura['status_error'],
+            'deposito' => FacturaDeposito::buscar($this->conexion, (int) $factura['id_pago'], $this->empresa, $facturaId),
             'partidas' => $partidas,
             'conceptos_historicos' => array_values($conceptosHistoricos),
         ];
@@ -350,6 +352,12 @@ final class FacturaPendienteAdministrador
     private function validarConPendiente(array $pendiente, array $datos): array
     {
         $resultado = $this->facturacion->validarBorrador($datos, $pendiente['conceptos_historicos']);
+        if ($resultado['valido'] && $pendiente['deposito'] !== null) {
+            $errorDeposito = FacturaDeposito::error(
+                $pendiente['deposito'], (float) $resultado['comprobante']['total'], $resultado['comprobante']['moneda']
+            );
+            if ($errorDeposito !== null) $resultado['errores'][] = $errorDeposito;
+        }
         if ((string) ($datos['exportacion'] ?? '01') !== '01') {
             $resultado['errores'][] = 'Esta tabla no tiene un campo para persistir Exportación; conserva la clave 01.';
         }

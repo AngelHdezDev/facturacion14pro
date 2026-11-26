@@ -4,30 +4,50 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/api/Autenticacion.php';
 require_once __DIR__ . '/api/ComplementoPagoAdministrador.php';
+require_once __DIR__ . '/api/ComplementoPagoConsulta.php';
 Autenticacion::exigirPagina();
 SesionEmpresa::iniciar();
 $_SESSION['complemento_pago_csrf'] ??= bin2hex(random_bytes(32));
 $_SESSION['complemento_timbrado_csrf'] ??= bin2hex(random_bytes(32));
 $error = '';
-$contexto = ['clientes' => [], 'formas_pago' => []];
+$contexto = ['clientes' => [], 'formas_pago' => [], 'empresa_nombre' => ''];
+$empresaFormulario = SesionEmpresa::empresaActual();
 $pagoId = filter_input(INPUT_GET, 'pago_id', FILTER_VALIDATE_INT) ?: 0;
 $movimiento = null;
+$facturaOrigen = null;
 try {
-    $administradorComplemento = new ComplementoPagoAdministrador(Conexion::obtener());
+    $administradorComplemento = new ComplementoPagoAdministrador(Conexion::obtener(), $pagoId);
+    if ($pagoId > 0) {
+        $movimiento = $administradorComplemento->movimientoDisponible($pagoId);
+    }
+    $empresaFormulario = $administradorComplemento->empresaId();
     $contexto = $administradorComplemento->contexto();
+} catch (ComplementoPagoValidacionException | ComplementoMovimientoAccesoException $excepcion) {
+    $error = $excepcion->getMessage();
 } catch (Throwable $excepcion) {
     error_log('Error al preparar el complemento de pago: ' . $excepcion->getMessage());
     $error = 'No fue posible cargar los datos para el complemento.';
 }
-if ($pagoId > 0 && isset($administradorComplemento)) {
-    try {
-        $movimiento = $administradorComplemento->movimientoDisponible($pagoId);
-    } catch (ComplementoPagoValidacionException $excepcion) {
-        $error = $excepcion->getMessage();
-    }
-}
 $esc = static fn(mixed $valor): string => htmlspecialchars((string) $valor, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
 $clienteAsignado = count($contexto['clientes']) === 1 ? $contexto['clientes'][0] : null;
+$facturaOrigenId = filter_input(INPUT_GET, 'factura_id', FILTER_VALIDATE_INT) ?: 0;
+if ($facturaOrigenId > 0 && $pagoId === 0 && $error === '') {
+    try {
+        $origen = (new ComplementoPagoConsulta(Conexion::obtener(), SesionEmpresa::empresaActual()))
+            ->facturaConComplementos($facturaOrigenId);
+        if (!$origen || !$origen['perfil_id'] || $origen['saldo'] <= 0 || (int) $origen['cancelado']
+            || str_contains(strtolower((string) $origen['status']), 'cancel')
+            || (int) ($clienteAsignado['id'] ?? 0) !== (int) $origen['cliente_id']) {
+            throw new ComplementoPagoValidacionException('La factura ya no está disponible para este complemento.');
+        }
+        $facturaOrigen = ['id' => (int) $origen['id'], 'perfil' => (int) $origen['perfil_id']];
+    } catch (ComplementoPagoValidacionException $excepcion) {
+        $error = $excepcion->getMessage();
+    } catch (Throwable $excepcion) {
+        error_log('Consulta de factura para complemento: ' . $excepcion->getMessage());
+        $error = 'No fue posible consultar la factura seleccionada.';
+    }
+}
 $repararFormaPago = static function (string $texto): string {
     return preg_replace_callback(
         '/Ã[^\x00-\x7F]|Â[^\x00-\x7F]|â[^\x00-\x7F]{2}/u',
@@ -57,7 +77,7 @@ require __DIR__ . '/templates/page-start.php';
 
 <?php if ($error !== ''): ?><div class="alert alert-danger"><?= $esc($error) ?></div><?php endif; ?>
 <?php if ($movimiento !== null): ?>
-<div class="alert alert-info">Movimiento #<?= (int) $movimiento['id'] ?> · Monto recibido:
+<div class="alert alert-info"><strong><?= $esc($contexto['empresa_nombre']) ?></strong> · Movimiento #<?= (int) $movimiento['id'] ?> · Monto recibido:
     <strong>$<?= $esc(number_format((float) $movimiento['monto'], 2, '.', ',')) ?></strong>.
     Los importes seleccionados deben sumar este monto.</div>
 <?php endif; ?>
@@ -65,7 +85,7 @@ require __DIR__ . '/templates/page-start.php';
     Puedes guardar el complemento como <strong>pendiente</strong> para timbrarlo después, o guardarlo.
 </div>
 
-<form id="complementoForm" data-empresa="<?= SesionEmpresa::empresaActual() ?>" novalidate>
+<form id="complementoForm" data-empresa="<?= $empresaFormulario ?>" novalidate>
     <div class="card mb-3">
         <div class="card-header"><h5 class="mb-0">Datos del pago</h5></div>
         <div class="card-body">
@@ -133,8 +153,11 @@ require __DIR__ . '/templates/page-start.php';
 
     <div class="card complemento-acciones-sticky">
         <div class="card-body d-flex flex-wrap justify-content-between align-items-center gap-3">
-            <div><small class="text-muted d-block">Monto total recibido</small><strong id="totalPago" class="fs-22">$0.00</strong>
-                <small id="avisoMovimiento" class="text-warning d-block"></small></div>
+            <div><small class="text-muted d-block">Total aplicado a facturas</small><strong id="totalPago" class="fs-22">$0.00</strong></div>
+            <div id="avisoMovimiento" class="alert mb-0 px-3 py-2 flex-grow-1 d-none" role="status" aria-atomic="true">
+                <strong id="tituloAvisoMovimiento" class="d-block"></strong>
+                <span id="detalleAvisoMovimiento"></span>
+            </div>
             <div class="d-flex flex-wrap gap-2">
                 <button id="guardarComplemento" class="btn btn-primary" type="submit" disabled><i data-lucide="save" class="fs-17 me-1"></i>Guardar complemento pendiente</button>
                 <button id="guardarYTimbrar" class="btn btn-outline-success" type="submit" disabled><i data-lucide="badge-check" class="fs-17 me-1"></i>Guardar y timbrar</button>
@@ -148,6 +171,7 @@ $configuracion = json_encode([
     'csrf' => $_SESSION['complemento_pago_csrf'],
     'csrfTimbrado' => $_SESSION['complemento_timbrado_csrf'],
     'pagoId' => $pagoId,
+    'facturaOrigen' => $facturaOrigen,
     'montoMovimiento' => $movimiento !== null ? (float) $movimiento['monto'] : null,
 ], JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_THROW_ON_ERROR);
 $pageScripts = '<script>window.complementoConfig=' . $configuracion . ';</script>' . <<<'HTML'
@@ -173,6 +197,8 @@ $pageScripts = '<script>window.complementoConfig=' . $configuracion . ';</script
     const body = document.getElementById('facturasBody');
     const total = document.getElementById('totalPago');
     const avisoMovimiento = document.getElementById('avisoMovimiento');
+    const tituloAvisoMovimiento = document.getElementById('tituloAvisoMovimiento');
+    const detalleAvisoMovimiento = document.getElementById('detalleAvisoMovimiento');
     const contador = document.getElementById('contadorFacturas');
     const seleccionarTodas = document.getElementById('seleccionarTodasFacturas');
     const uuidManual = document.getElementById('uuidManual');
@@ -210,15 +236,16 @@ $pageScripts = '<script>window.complementoConfig=' . $configuracion . ';</script
     const idSolicitud = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
     let solicitudActual = 0;
     let enProceso = false;
+    let excesoNotificado = false;
 
-    function aviso(texto, diagnostico = null) {
+    function aviso(texto, diagnostico = null, titulo = 'No se pudo continuar') {
         const detalles = [texto];
         if (diagnostico?.etapa) detalles.push('Etapa: ' + diagnostico.etapa);
         if (diagnostico?.codigo_sql) detalles.push('Código SQL: ' + diagnostico.codigo_sql);
         if (diagnostico?.referencia) detalles.push('Referencia para el registro del servidor: ' + diagnostico.referencia);
         const mensaje = detalles.join('\n');
         if (window.Swal) return Swal.fire({
-            icon: 'error', title: 'No se pudo continuar', text: mensaje,
+            icon: 'error', title: titulo, text: mensaje,
             didOpen: popup => { popup.querySelector('.swal2-html-container').style.whiteSpace = 'pre-line'; },
         });
         alert(mensaje);
@@ -263,8 +290,26 @@ $pageScripts = '<script>window.complementoConfig=' . $configuracion . ';</script
         }
         return '';
     }
-    function actualizarTotal() {
-        let suma = 0;
+    function actualizarAvisoMovimiento(totalCentavos, visible) {
+        const monto = window.complementoConfig.montoMovimiento;
+        const mostrar = monto !== null && visible;
+        avisoMovimiento.classList.toggle('d-none', !mostrar);
+        if (!mostrar) return null;
+
+        const diferencia = Math.round(monto * 100) - totalCentavos;
+        const importe = dinero(Math.abs(diferencia) / 100);
+        const titulo = diferencia === 0 ? 'La suma coincide con el movimiento'
+            : diferencia > 0 ? 'Faltan ' + importe + ' por aplicar' : 'La suma excede el movimiento por ' + importe;
+        const detalle = 'Monto del movimiento: ' + dinero(monto) + ' · Total aplicado: ' + dinero(totalCentavos / 100);
+        avisoMovimiento.classList.toggle('alert-warning', diferencia > 0);
+        avisoMovimiento.classList.toggle('alert-danger', diferencia < 0);
+        avisoMovimiento.classList.toggle('alert-success', diferencia === 0);
+        if (tituloAvisoMovimiento.textContent !== titulo) tituloAvisoMovimiento.textContent = titulo;
+        if (detalleAvisoMovimiento.textContent !== detalle) detalleAvisoMovimiento.textContent = detalle;
+        return {diferencia, importe, titulo, detalle};
+    }
+    function actualizarTotal(mensajeSeleccion = '') {
+        let totalCentavos = 0;
         let cantidad = 0;
         let hayMontoInvalido = false;
         const filas = [...body.querySelectorAll('tr[data-factura-id]')];
@@ -288,7 +333,7 @@ $pageScripts = '<script>window.complementoConfig=' . $configuracion . ';</script
                     restante.textContent = '—';
                 } else {
                     const pagado = montoNumerico(monto);
-                    suma += pagado;
+                    totalCentavos += Math.round(pagado * 100);
                     restante.textContent = dinero(Math.max(0, saldo - pagado));
                 }
             } else {
@@ -308,16 +353,20 @@ $pageScripts = '<script>window.complementoConfig=' . $configuracion . ';</script
         avisoLimite.textContent = excedeLimite
             ? 'Seleccionaste ' + cantidad + ' facturas. Solo se permiten 20 por complemento; desmarca ' + (cantidad - 20) + ' para continuar.'
             : '';
-        total.textContent = dinero(suma);
-        const montoMovimiento = window.complementoConfig.montoMovimiento;
-        const diferenciaMovimiento = montoMovimiento !== null
-            && Math.round(suma * 100) !== Math.round(montoMovimiento * 100);
-        avisoMovimiento.textContent = diferenciaMovimiento && cantidad
-            ? 'La suma debe coincidir con el movimiento de ' + dinero(montoMovimiento) + '.' : '';
-        const deshabilitar = enProceso || !cantidad || hayMontoInvalido || excedeLimite || diferenciaMovimiento
+        total.textContent = dinero(totalCentavos / 100);
+        const resumenMovimiento = actualizarAvisoMovimiento(totalCentavos, cantidad > 0 && !hayMontoInvalido);
+        const deshabilitar = enProceso || !cantidad || hayMontoInvalido || excedeLimite || Boolean(resumenMovimiento?.diferencia)
             || !cliente.value || !perfil.value || !forma.value || !fecha.value || fecha.value > fecha.max;
         guardar.disabled = deshabilitar;
         guardarYTimbrar.disabled = deshabilitar;
+        if (cantidad === 0 || resumenMovimiento?.diferencia >= 0) excesoNotificado = false;
+        if (resumenMovimiento?.diferencia < 0 && !excesoNotificado) {
+            excesoNotificado = true;
+            const ajuste = 'Reduce ' + resumenMovimiento.importe + ' del total aplicado a las facturas.';
+            aviso([resumenMovimiento.detalle, ajuste, mensajeSeleccion].filter(Boolean).join('\n\n'), null, resumenMovimiento.titulo);
+        } else if (mensajeSeleccion) {
+            aviso(mensajeSeleccion);
+        }
     }
     seleccionarTodas.addEventListener('change', () => {
         const primera = [...body.querySelectorAll('tr[data-factura-id]')].find(tr => tr.querySelector('input[type=checkbox]').checked);
@@ -331,8 +380,7 @@ $pageScripts = '<script>window.complementoConfig=' . $configuracion . ';</script
                 && (!tratamiento || fila.dataset.tratamiento === tratamiento);
             if (seleccionarTodas.checked && !check.checked && !check.disabled) incompatibles = true;
         });
-        actualizarTotal();
-        if (incompatibles) aviso('Hay facturas con tratamientos fiscales distintos. Crea complementos separados.');
+        actualizarTotal(incompatibles ? 'Hay facturas con tratamientos fiscales distintos. Crea complementos separados.' : '');
     });
     function agregarFilaFactura(factura) {
             const tr = document.createElement('tr');
@@ -401,9 +449,16 @@ $pageScripts = '<script>window.complementoConfig=' . $configuracion . ';</script
     function mostrarFacturas(facturas) {
         body.replaceChildren();
         if (!facturas.length) return mostrarVacio('No hay facturas PPD timbradas con saldo para este perfil fiscal.');
-        facturas.forEach(agregarFilaFactura);
+        facturas.forEach(factura => {
+            const fila = agregarFilaFactura(factura);
+            if (factura.id === facturaOrigen?.id && factura.saldo > 0) {
+                fila.querySelector('input[type="checkbox"]').click();
+            }
+        });
+        facturaOrigen = null;
         actualizarTotal();
     }
+    let facturaOrigen = window.complementoConfig.facturaOrigen;
     async function cargarPerfilesCliente() {
         const actual = ++solicitudActual;
         perfil.replaceChildren(new Option('Cargando perfiles fiscales...', ''));
@@ -428,6 +483,10 @@ $pageScripts = '<script>window.complementoConfig=' . $configuracion . ';</script
                 perfil.add(opcion);
             });
             perfil.disabled = !disponibles.length;
+            if (facturaOrigen && disponibles.some(item => Number(item.id) === facturaOrigen.perfil)) {
+                perfil.value = String(facturaOrigen.perfil);
+                perfil.dispatchEvent(new Event('change'));
+            }
             if (!disponibles.length) mostrarVacio('No hay facturas PPD con saldo pendiente para esta empresa y cliente.');
         } catch (error) {
             if (actual === solicitudActual) aviso(error.message, error.diagnostico);
@@ -437,7 +496,7 @@ $pageScripts = '<script>window.complementoConfig=' . $configuracion . ';</script
     document.addEventListener('visibilitychange', async () => {
         if (document.visibilityState !== 'visible') return;
         try {
-            const datos = await obtener('api/complementos-pago-crear.php?accion=empresa');
+            const datos = await obtener('api/complementos-pago-crear.php?accion=empresa&pago_id=' + encodeURIComponent(window.complementoConfig.pagoId || ''));
             if (Number(datos.empresa_id) !== Number(form.dataset.empresa)) window.location.reload();
         } catch { /* La validación final sigue en el servidor. */ }
     });
@@ -461,7 +520,8 @@ $pageScripts = '<script>window.complementoConfig=' . $configuracion . ';</script
         try {
             const factura = await obtener('api/complementos-pago-crear.php?accion=uuid&cliente_id='
                 + encodeURIComponent(cliente.value) + '&perfil_id=' + encodeURIComponent(perfil.value)
-                + '&uuid=' + encodeURIComponent(uuidManual.value.trim()));
+                + '&uuid=' + encodeURIComponent(uuidManual.value.trim())
+                + '&pago_id=' + encodeURIComponent(window.complementoConfig.pagoId || ''));
             const existente = [...body.querySelectorAll('tr[data-factura-id]')].find(tr =>
                 Number(tr.dataset.facturaId) === factura.id || tr.querySelector('.font-monospace')?.textContent === factura.uuid);
             if (existente) return aviso('Esta factura ya aparece en el complemento.');
@@ -476,10 +536,11 @@ $pageScripts = '<script>window.complementoConfig=' . $configuracion . ';</script
             agregarUuid.disabled = !perfil.value;
         }
     });
-    forma.addEventListener('change', actualizarTotal);
-    fecha.addEventListener('change', actualizarTotal);
+    forma.addEventListener('change', () => actualizarTotal());
+    fecha.addEventListener('change', () => actualizarTotal());
     form.addEventListener('submit', async event => {
         event.preventDefault();
+        actualizarTotal();
         if (enProceso || (guardar.disabled && guardarYTimbrar.disabled)) return;
         actualizarHoraPago();
         const timbrarAlGuardar = event.submitter === guardarYTimbrar;
@@ -523,13 +584,14 @@ $pageScripts = '<script>window.complementoConfig=' . $configuracion . ';</script
                     const respuestaTimbrado = await fetch('api/complementos-pago-timbrar.php', {
                         method: 'POST', credentials: 'same-origin',
                         headers: {'Content-Type': 'application/json', 'Accept': 'application/json'},
-                        body: JSON.stringify({id: payload.complemento.id, csrf: window.complementoConfig.csrfTimbrado}),
+                        body: JSON.stringify({id: payload.complemento.id, pago_id: window.complementoConfig.pagoId || null,
+                            csrf: window.complementoConfig.csrfTimbrado}),
                     });
                     const timbrado = await leerRespuesta(respuestaTimbrado, 'timbrar el complemento');
                     if (!respuestaTimbrado.ok || !timbrado.ok) throw new Error(timbrado.error || 'El PAC no pudo timbrar el complemento.');
-                    if (window.Swal) await Swal.fire({icon: 'success', title: 'Complemento timbrado',
-                        text: 'UUID: ' + timbrado.uuid});
-                    else alert('Complemento timbrado. UUID: ' + timbrado.uuid);
+                    const confirmacion = 'UUID: ' + timbrado.uuid + (timbrado.mensaje ? ' · ' + timbrado.mensaje : '');
+                    if (window.Swal) await Swal.fire({icon: 'success', title: 'Complemento timbrado', text: confirmacion});
+                    else alert('Complemento timbrado. ' + confirmacion);
                 } catch (error) {
                     const mensaje = payload.complemento.folio + ' sí quedó guardado. No se completó el timbrado: '
                         + (error instanceof Error ? error.message : 'Revisa el detalle del complemento.');
@@ -542,7 +604,9 @@ $pageScripts = '<script>window.complementoConfig=' . $configuracion . ';</script
             } else {
                 alert(payload.complemento.folio + ' quedó pendiente, sin timbrar.');
             }
-            window.location.assign('complementos-pago.php?id=' + encodeURIComponent(payload.complemento.id));
+            const destino = new URLSearchParams({id: payload.complemento.id});
+            if (window.complementoConfig.pagoId) destino.set('pago_id', window.complementoConfig.pagoId);
+            window.location.assign('complementos-pago.php?' + destino);
         } catch (error) {
             await aviso(error.message || 'No fue posible guardar el complemento.', error.diagnostico);
             guardar.innerHTML = textoGuardar;

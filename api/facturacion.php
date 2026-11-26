@@ -3,7 +3,9 @@
 declare(strict_types=1);
 
 require_once __DIR__ . '/FacturaPendienteAdministrador.php';
+require_once __DIR__ . '/FacturaCreacionAdministrador.php';
 require_once __DIR__ . '/Autenticacion.php';
+require_once __DIR__ . '/RazonSocialVisible.php';
 Autenticacion::exigirApi();
 
 header('Content-Type: application/json; charset=utf-8');
@@ -47,7 +49,7 @@ try {
             'ok' => true,
             'resultado' => $facturaId > 0
                 ? $pendientes->validar($facturaId, $datos)
-                : $administrador->validarBorrador($datos),
+                : (new FacturaCreacionAdministrador(Conexion::obtener()))->validar($datos),
         ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
         exit;
     }
@@ -59,6 +61,12 @@ try {
         'pendiente' => $pendientes->obtener(filter_input(INPUT_GET, 'factura_id', FILTER_VALIDATE_INT) ?: 0),
         default => throw new RuntimeException('La operación solicitada no existe.'),
     };
+    if ($accion === 'perfiles') {
+        foreach ($respuesta['perfiles'] as &$perfil) {
+            $perfil['razon_social'] = RazonSocialVisible::formatear((string) $perfil['razon_social']);
+        }
+        unset($perfil);
+    }
     echo json_encode(['ok' => true, 'datos' => $respuesta], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
 } catch (JsonException $error) {
     http_response_code(400);
