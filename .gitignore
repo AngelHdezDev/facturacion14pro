@@ -2,3 +2,4 @@
 /api/cron-token.local
 /api/encriptador.php
 /tmp/banca-diagnostico-*.txt
+/.env
