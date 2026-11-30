@@ -2,6 +2,8 @@
 
 declare(strict_types=1);
 
+require_once __DIR__ . '/Conexion.php';
+
 final class CorreoComprobanteServicio
 {
     public function __construct(private readonly PDO $conexion, private readonly string $raiz)
@@ -10,10 +12,13 @@ final class CorreoComprobanteServicio
 
     public function enviar(string $tipo, int $id, int $empresa, int $usuario, bool $automatico = false, ?string $correoAlternativo = null): string
     {
-        $clave = trim((string) getenv('MANDRILL_API_KEY'));
-        $remitente = trim((string) getenv('CFDI_CORREO_REMITENTE'));
-        if ($clave === '' || !filter_var($remitente, FILTER_VALIDATE_EMAIL)) {
-            throw new RuntimeException('Configura el remitente de CFDI y la conexión con Mailchimp Transactional.');
+        $clave = trim(Conexion::variableEntorno('MANDRILL_API_KEY'));
+        $remitente = trim(Conexion::variableEntorno('CFDI_CORREO_REMITENTE'));
+        if ($clave === '') {
+            throw new RuntimeException('Falta configurar MANDRILL_API_KEY para el envío por correo.');
+        }
+        if (!filter_var($remitente, FILTER_VALIDATE_EMAIL)) {
+            throw new RuntimeException('Configura un correo válido en CFDI_CORREO_REMITENTE para poder enviar.');
         }
         if (!in_array($tipo, ['factura', 'complemento'], true) || $id <= 0) {
             throw new RuntimeException('El comprobante solicitado no es válido.');
@@ -109,7 +114,7 @@ final class CorreoComprobanteServicio
 
     public function enviarAlTimbrar(string $tipo, int $id, int $empresa, int $usuario, string $ambiente): string
     {
-        if ($ambiente !== 'produccion' || !filter_var(getenv('CFDI_CORREO_AUTOMATICO'), FILTER_VALIDATE_BOOL)) return '';
+        if ($ambiente !== 'produccion' || !filter_var(Conexion::variableEntorno('CFDI_CORREO_AUTOMATICO'), FILTER_VALIDATE_BOOL)) return '';
         try {
             return $this->enviar($tipo, $id, $empresa, $usuario, true);
         } catch (Throwable $error) {

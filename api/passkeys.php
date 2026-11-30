@@ -113,13 +113,13 @@ function registrarFalloPasskey(PDO $conexion): void
     ]);
 }
 
-$config = require __DIR__ . '/passkeys_config.php';
 $accion = (string) ($_GET['accion'] ?? '');
 $conexion = null;
 try {
     if ($accion === 'bootstrap' && ($_SERVER['REQUEST_METHOD'] ?? '') === 'GET') {
         $_SESSION['login_csrf'] ??= bin2hex(random_bytes(32));
         try {
+            $config = require __DIR__ . '/passkeys_config.php';
             comprobarConfiguracionPasskey($config);
             $conexion = Conexion::obtener();
             $disponible = (bool) $conexion->query("SHOW TABLES LIKE 'usuarios_passkeys'")->fetchColumn();
@@ -129,6 +129,7 @@ try {
         responderPasskey(['ok' => true, 'csrf' => $_SESSION['login_csrf'], 'disponible' => $disponible]);
     }
     if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') responderPasskey(['ok' => false, 'error' => 'Usa POST.'], 405);
+    $config = require __DIR__ . '/passkeys_config.php';
     comprobarConfiguracionPasskey($config);
     $datos = cuerpoPasskey();
     comprobarSolicitudPasskey($datos, $config);

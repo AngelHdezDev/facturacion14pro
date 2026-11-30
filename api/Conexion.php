@@ -5,6 +5,7 @@ declare(strict_types=1);
 final class Conexion
 {
     private static ?PDO $instancia = null;
+    private static ?array $configuracion = null;
 
     public static function obtener(): PDO
     {
@@ -12,7 +13,7 @@ final class Conexion
             return self::$instancia;
         }
 
-        $configuracion = self::leerEnv(dirname(__DIR__) . DIRECTORY_SEPARATOR . '.env');
+        $configuracion = self::configuracionLocal();
         
         // Incluimos BD_PORT en la validación (con fallback opcional a 3306 si no existe)
         foreach (['BD_HOST', 'BD_NAME', 'BD_USR_NAME', 'BD_USR_PASSWD'] as $clave) {
@@ -43,6 +44,18 @@ final class Conexion
         );
 
         return self::$instancia;
+    }
+
+    /** @return array<string, string> */
+    private static function configuracionLocal(): array
+    {
+        return self::$configuracion ??= self::leerEnv(dirname(__DIR__) . DIRECTORY_SEPARATOR . '.env');
+    }
+
+    public static function variableEntorno(string $clave): string
+    {
+        $valor = getenv($clave);
+        return $valor !== false ? $valor : (self::configuracionLocal()[$clave] ?? '');
     }
 
     /** @return array<string, string> */
